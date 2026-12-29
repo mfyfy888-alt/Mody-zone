@@ -3,24 +3,51 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   DOOR_INTERACT_DIST,
-  DOORS,
   PLAYER_EYE_HEIGHT,
   WARDROBE_INTERACT_DIST,
-  WARDROBES,
-  getFloorTypeAt,
-  getRoomNameAt,
   getWardrobeInsidePosition,
 } from '../shared/houseMap';
+import {
+  getFloorTypeForMap,
+  getMapDefinition,
+  getReverbZoneForMap,
+  getRoomNameForMap,
+  type MapDefinition,
+  type MapId,
+} from '../shared/maps';
 import { getModeDefinition, type GameModeId, type SoundWaveEvent } from '../shared/modes';
 import { stepPlayerPhysics, type PlayerKinematics } from '../shared/movement';
-import type { PlayerSnapshot } from '../shared/protocol';
-import { buildAbandonedHouse, createPlayerAvatar, type RemotePlayerRig } from './houseBuilder';
+import {
+  EMOTE_LIST,
+  type BananaState,
+  type EmoteId,
+  type GeneratorState,
+  type KeyState,
+  type PlayerSnapshot,
+  type ToolPickupState,
+} from '../shared/protocol';
+import type { PuzzlePublicState } from '../shared/puzzles';
+import { createPlayerAvatar, type RemotePlayerRig } from './houseBuilder';
 import { soundEngine } from './soundEngine';
 import { createHouseTextures } from './textures';
+import { buildWorldForMap, type BuiltWorld } from './worldBuilder';
 
 export interface InteractionPrompt {
-  kind: 'door' | 'wardrobe' | 'wardrobe-exit';
+  kind:
+    | 'door'
+    | 'wardrobe'
+    | 'wardrobe-exit'
+    | 'prop'
+    | 'note'
+    | 'key'
+    | 'generator'
+    | 'pickup'
+    | 'puzzle'
+    | 'puzzle-part'
+    | 'exit'
+    | 'tag';
   id: string;
+  secondaryId?: string;
   label: string;
 }
 
@@ -42,6 +69,9 @@ export interface InputBridge {
   addLookDelta: (dx: number, dy: number) => void;
   toggleFlashlight: () => void;
   triggerInteract: () => void;
+  triggerToolUse: () => void;
+  triggerBanana: () => void;
+  triggerEmote: (emote: EmoteId) => void;
   requestLock: () => void;
 }
 
@@ -51,19 +81,39 @@ export interface TimedSnapshot {
   players: PlayerSnapshot[];
 }
 
+export interface PendingShardBurst {
+  x: number;
+  y: number;
+  z: number;
+  material: 'glass' | 'ceramic';
+}
+
 export interface WorldSyncState {
-  phase: 'home' | 'lobby' | 'exploring';
+  phase: 'home' | 'lobby' | 'exploring' | 'ended';
+  mapId: MapId;
   activeMode: GameModeId;
+  toolsEnabled: boolean;
+  blackout: boolean;
   blindVisionPreview: boolean;
   selfId: string | null;
   players: PlayerSnapshot[];
   doors: Record<string, boolean>;
   wardrobesOccupied: Record<string, string>;
+  brokenProps: string[];
+  bananas: BananaState[];
+  keys: KeyState[];
+  generators: GeneratorState[];
+  toolPickups: ToolPickupState[];
+  puzzles: PuzzlePublicState[];
+  exitUnlocked: boolean;
+  seekerId: string | null;
   latestServerSelf: PlayerSnapshot | null;
   latestServerSelfVersion: number;
   snapshotBuffer: TimedSnapshot[];
   serverTimeOffset: number; // estimated (serverNow - perfNow)
   pendingSoundWaves: SoundWaveEvent[];
+  pendingShardBursts: PendingShardBurst[];
+  pendingSlipSpin: boolean;
 }
 
 interface PendingInput {
@@ -92,6 +142,21 @@ interface HorrorViewportProps {
   onToggleFlashlight: (on: boolean) => void;
   onInteractDoor: (doorId: string) => void;
   onInteractWardrobe: (wardrobeId: string) => void;
+  onInteractProp: (propId: string) => void;
+  onReadNote: (noteId: string) => void;
+  onPickupKey: (keyId: string) => void;
+  onToggleGenerator: (generatorId: string) => void;
+  onPickupTool: (pickupId: string) => void;
+  onOpenPuzzle: (puzzleId: string) => void;
+  onTriggerPuzzlePart: (puzzleId: string, partId: string) => void;
+  onEscapeExit: () => void;
+  onTagPlayer: (targetId: string) => void;
+  onBananaSlip: (bananaId: string) => void;
+  onThrowBanana: () => void;
+  onUseTool: () => void;
+  onSendEmote: (emote: EmoteId) => void;
+  onMirrorScare: () => void;
+  onReverbZoneChange: (zone: 'room' | 'corridor' | 'outdoor') => void;
   onHudChange: (hud: HudTelemetry) => void;
   onContextError?: (msg: string) => void;
 }
@@ -141,11 +206,32 @@ interface RemoteEntry {
   walkPhase: number;
   lastStepHalfCycle: number;
   wasVisible: boolean;
-  // CrossFade blend weights (sum naturally via smooth exponential damping)
   idleW: number;
   walkW: number;
   runW: number;
   airW: number;
+  emoteSprite: THREE.Sprite | null;
+  emoteKey: string;
+}
+
+function makeEmojiSprite(emoji: string): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 128, 128);
+    ctx.font = '88px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(emoji, 64, 68);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(0.65, 0.65, 1);
+  sprite.position.set(0, 2.38, 0);
+  return sprite;
 }
 
 export function HorrorViewport({
@@ -155,6 +241,21 @@ export function HorrorViewport({
   onToggleFlashlight,
   onInteractDoor,
   onInteractWardrobe,
+  onInteractProp,
+  onReadNote,
+  onPickupKey,
+  onToggleGenerator,
+  onPickupTool,
+  onOpenPuzzle,
+  onTriggerPuzzlePart,
+  onEscapeExit,
+  onTagPlayer,
+  onBananaSlip,
+  onThrowBanana,
+  onUseTool,
+  onSendEmote,
+  onMirrorScare,
+  onReverbZoneChange,
   onHudChange,
   onContextError,
 }: HorrorViewportProps) {
@@ -164,6 +265,21 @@ export function HorrorViewport({
     onToggleFlashlight,
     onInteractDoor,
     onInteractWardrobe,
+    onInteractProp,
+    onReadNote,
+    onPickupKey,
+    onToggleGenerator,
+    onPickupTool,
+    onOpenPuzzle,
+    onTriggerPuzzlePart,
+    onEscapeExit,
+    onTagPlayer,
+    onBananaSlip,
+    onThrowBanana,
+    onUseTool,
+    onSendEmote,
+    onMirrorScare,
+    onReverbZoneChange,
     onHudChange,
     onContextError,
   });
@@ -172,6 +288,21 @@ export function HorrorViewport({
     onToggleFlashlight,
     onInteractDoor,
     onInteractWardrobe,
+    onInteractProp,
+    onReadNote,
+    onPickupKey,
+    onToggleGenerator,
+    onPickupTool,
+    onOpenPuzzle,
+    onTriggerPuzzlePart,
+    onEscapeExit,
+    onTagPlayer,
+    onBananaSlip,
+    onThrowBanana,
+    onUseTool,
+    onSendEmote,
+    onMirrorScare,
+    onReverbZoneChange,
     onHudChange,
     onContextError,
   };
@@ -237,8 +368,40 @@ export function HorrorViewport({
     scene.add(hemi);
 
     const textures = createHouseTextures(isMobile ? 2 : renderer.capabilities.getMaxAnisotropy());
-    const house = buildAbandonedHouse(textures, isSoftwareGl, isMobile);
+    let activeMapId: MapId = syncRef.current.mapId || 'house';
+    let activeMap: MapDefinition = getMapDefinition(activeMapId);
+    let house: BuiltWorld = buildWorldForMap(activeMap, textures, isSoftwareGl, isMobile);
     scene.add(house.group);
+    scene.background = new THREE.Color(activeMap.atmosphere.bgColor);
+    (scene.fog as THREE.FogExp2).color.setHex(activeMap.atmosphere.fogColor);
+    (scene.fog as THREE.FogExp2).density = activeMap.atmosphere.fogDensity;
+
+    // Mirror scare client-only state (strictly max once per 2 minutes, no blood)
+    let mirrorArmed = false;
+    let mirrorArmedYaw = 0;
+    let mirrorStareAccum = 0;
+    let lastMirrorScareAt = -120_000;
+    let slipSpinTimer = 0;
+    const localSlippedBananas = new Set<string>();
+    let lastReverbZone: 'room' | 'corridor' | 'outdoor' = 'room';
+
+    const swapWorldMap = (nextMapId: MapId) => {
+      if (nextMapId === activeMapId) return;
+      scene.remove(house.group);
+      house.dispose();
+      activeMapId = nextMapId;
+      activeMap = getMapDefinition(nextMapId);
+      house = buildWorldForMap(activeMap, textures, isSoftwareGl, isMobile);
+      scene.add(house.group);
+      scene.background = new THREE.Color(activeMap.atmosphere.bgColor);
+      (scene.fog as THREE.FogExp2).color.setHex(activeMap.atmosphere.fogColor);
+      hemi.color.setHex(activeMap.atmosphere.hemiSky);
+      hemi.groundColor.setHex(activeMap.atmosphere.hemiGround);
+      prevWardrobesOccupied.clear();
+      mirrorArmed = false;
+      mirrorStareAccum = 0;
+      localSlippedBananas.clear();
+    };
 
     // Local player's handheld flashlight
     const flashlight = new THREE.SpotLight(0xffebd0, 18, 22, Math.PI / 5.6, 0.6, 1.35);
@@ -427,9 +590,9 @@ export function HorrorViewport({
       const state = syncRef.current;
       const self = state.selfId ? state.players.find((p) => p.id === state.selfId) : undefined;
       const hiding = Boolean(self?.hidingInWardrobeId);
-      const roomName = getRoomNameAt(kin.x, kin.z);
+      const roomName = getRoomNameForMap(activeMap, kin.x, kin.z);
       const batteryInt = Math.round(batteryLevel);
-      const sig = `${roomName}|${flashlightOn}|${batteryInt}|${hiding}|${pointerLocked}|${currentFps}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
+      const sig = `${roomName}|${flashlightOn}|${batteryInt}|${hiding}|${pointerLocked}|${currentFps}|${curPrompt?.kind ?? ''}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
       if (force || sig !== lastHudSignature) {
         lastHudSignature = sig;
         callbacksRef.current.onHudChange({
@@ -461,7 +624,104 @@ export function HorrorViewport({
       let best: InteractionPrompt | null = null;
       let bestDist = Infinity;
 
-      for (const d of DOORS) {
+      // Hide & Seek tag prompt for seeker
+      if (state.activeMode === 'hide_seek' && state.seekerId === self.id) {
+        for (const other of state.players) {
+          if (other.id === self.id || other.found) continue;
+          const d = Math.hypot(kin.x - other.x, kin.z - other.z);
+          if (d <= 2.6 && d < bestDist) {
+            bestDist = d;
+            best = { kind: 'tag', id: other.id, label: `امسك ${other.name}!` };
+          }
+        }
+      }
+
+      // Exit door
+      const exitDist = Math.hypot(kin.x - activeMap.exitDoor.x, kin.z - activeMap.exitDoor.z);
+      if (exitDist <= 3.0 && exitDist < bestDist) {
+        bestDist = exitDist;
+        best = {
+          kind: 'exit',
+          id: 'exit',
+          label: state.exitUnlocked ? 'اهرب من المكان!' : 'باب الخروج مقفول',
+        };
+      }
+
+      for (const k of state.keys) {
+        if (k.collected) continue;
+        const d = Math.hypot(kin.x - k.x, kin.z - k.z);
+        if (d <= 2.5 && d < bestDist) {
+          bestDist = d;
+          best = { kind: 'key', id: k.id, label: `خد ${k.labelAr}` };
+        }
+      }
+
+      if (state.activeMode === 'generators') {
+        for (const g of state.generators) {
+          if (g.on) continue;
+          const d = Math.hypot(kin.x - g.x, kin.z - g.z);
+          if (d <= 2.6 && d < bestDist) {
+            bestDist = d;
+            best = { kind: 'generator', id: g.id, label: `شغّل ${g.labelAr}` };
+          }
+        }
+      }
+
+      if (state.toolsEnabled) {
+        for (const tp of state.toolPickups) {
+          if (!tp.available) continue;
+          const d = Math.hypot(kin.x - tp.x, kin.z - tp.z);
+          if (d <= 2.3 && d < bestDist) {
+            bestDist = d;
+            best = { kind: 'pickup', id: tp.id, label: 'اشحن أداتك' };
+          }
+        }
+      }
+
+      for (const pz of state.puzzles) {
+        if (pz.solved) continue;
+        if (pz.secondaryPoints) {
+          for (const pt of pz.secondaryPoints) {
+            if (pt.active) continue;
+            const d = Math.hypot(kin.x - pt.x, kin.z - pt.z);
+            if (d <= 2.5 && d < bestDist) {
+              bestDist = d;
+              best = {
+                kind: 'puzzle-part',
+                id: pz.id,
+                secondaryId: pt.id,
+                label: `${pt.labelAr} (${pz.titleAr})`,
+              };
+            }
+          }
+        }
+        if (pz.kind === 'code' || pz.kind === 'sequence' || pz.kind === 'clock' || pz.kind === 'rhythm') {
+          const d = Math.hypot(kin.x - pz.x, kin.z - pz.z);
+          if (d <= 2.6 && d < bestDist) {
+            bestDist = d;
+            best = { kind: 'puzzle', id: pz.id, label: `حل لغز: ${pz.titleAr}` };
+          }
+        }
+      }
+
+      for (const n of activeMap.notes) {
+        const d = Math.hypot(kin.x - n.x, kin.z - n.z);
+        if (d <= 2.2 && d < bestDist) {
+          bestDist = d;
+          best = { kind: 'note', id: n.id, label: `اقرأ: ${n.titleAr}` };
+        }
+      }
+
+      for (const pr of activeMap.props) {
+        if (state.brokenProps.includes(pr.id)) continue;
+        const d = Math.hypot(kin.x - pr.x, kin.z - pr.z);
+        if (d <= 2.1 && d < bestDist) {
+          bestDist = d;
+          best = { kind: 'prop', id: pr.id, label: `وقّع/اكسر ${pr.labelAr}` };
+        }
+      }
+
+      for (const d of activeMap.doors) {
         const dist = Math.hypot(kin.x - d.x, kin.z - d.z);
         if (dist <= DOOR_INTERACT_DIST && dist < bestDist) {
           bestDist = dist;
@@ -474,7 +734,7 @@ export function HorrorViewport({
         }
       }
 
-      for (const w of WARDROBES) {
+      for (const w of activeMap.wardrobes) {
         const dist = Math.hypot(kin.x - w.x, kin.z - w.z);
         if (dist <= WARDROBE_INTERACT_DIST && dist < bestDist) {
           const occupied = Boolean(state.wardrobesOccupied[w.id]);
@@ -493,10 +753,43 @@ export function HorrorViewport({
     const triggerInteract = () => {
       const prompt = computeNearestPrompt();
       if (!prompt) return;
-      if (prompt.kind === 'door') {
-        callbacksRef.current.onInteractDoor(prompt.id);
-      } else if (prompt.kind === 'wardrobe' || prompt.kind === 'wardrobe-exit') {
-        callbacksRef.current.onInteractWardrobe(prompt.id);
+      switch (prompt.kind) {
+        case 'door':
+          callbacksRef.current.onInteractDoor(prompt.id);
+          break;
+        case 'wardrobe':
+        case 'wardrobe-exit':
+          callbacksRef.current.onInteractWardrobe(prompt.id);
+          break;
+        case 'prop':
+          callbacksRef.current.onInteractProp(prompt.id);
+          break;
+        case 'note':
+          callbacksRef.current.onReadNote(prompt.id);
+          break;
+        case 'key':
+          callbacksRef.current.onPickupKey(prompt.id);
+          break;
+        case 'generator':
+          callbacksRef.current.onToggleGenerator(prompt.id);
+          break;
+        case 'pickup':
+          callbacksRef.current.onPickupTool(prompt.id);
+          break;
+        case 'puzzle':
+          callbacksRef.current.onOpenPuzzle(prompt.id);
+          break;
+        case 'puzzle-part':
+          if (prompt.secondaryId) {
+            callbacksRef.current.onTriggerPuzzlePart(prompt.id, prompt.secondaryId);
+          }
+          break;
+        case 'exit':
+          callbacksRef.current.onEscapeExit();
+          break;
+        case 'tag':
+          callbacksRef.current.onTagPlayer(prompt.id);
+          break;
       }
     };
 
@@ -525,7 +818,7 @@ export function HorrorViewport({
       localPitch -= dy * sensitivity;
 
       if (self?.hidingInWardrobeId) {
-        const w = WARDROBES.find((it) => it.id === self.hidingInWardrobeId);
+        const w = activeMap.wardrobes.find((it) => it.id === self.hidingInWardrobeId);
         if (w) {
           const diff = THREE.MathUtils.clamp(angleDiff(localYaw, w.facingYaw), -0.42, 0.42);
           localYaw = w.facingYaw + diff;
@@ -551,6 +844,16 @@ export function HorrorViewport({
       }
     };
 
+    const triggerToolUse = () => {
+      callbacksRef.current.onUseTool();
+    };
+    const triggerBanana = () => {
+      callbacksRef.current.onThrowBanana();
+    };
+    const triggerEmote = (emote: EmoteId) => {
+      callbacksRef.current.onSendEmote(emote);
+    };
+
     inputBridgeRef.current = {
       joyX: 0,
       joyY: 0,
@@ -559,6 +862,9 @@ export function HorrorViewport({
       addLookDelta: (dx, dy) => addLookDelta(dx, dy, 0.0046),
       toggleFlashlight,
       triggerInteract,
+      triggerToolUse,
+      triggerBanana,
+      triggerEmote,
       requestLock,
     };
 
@@ -599,6 +905,7 @@ export function HorrorViewport({
           },
           inp.dt,
           openDoors,
+          activeMap,
         );
       }
 
@@ -657,7 +964,23 @@ export function HorrorViewport({
       } else if (e.code === 'KeyE') {
         triggerInteract();
       } else if (e.code === 'KeyF') {
+        if (syncRef.current.toolsEnabled) {
+          triggerToolUse();
+        } else {
+          toggleFlashlight();
+        }
+      } else if (e.code === 'KeyQ') {
         toggleFlashlight();
+      } else if (e.code === 'KeyG') {
+        triggerBanana();
+      } else if (e.code === 'Digit1') {
+        triggerEmote('wave');
+      } else if (e.code === 'Digit2') {
+        triggerEmote('laugh');
+      } else if (e.code === 'Digit3') {
+        triggerEmote('scared');
+      } else if (e.code === 'Digit4') {
+        triggerEmote('point');
       }
     };
 
@@ -892,15 +1215,103 @@ export function HorrorViewport({
       }
 
       const state = syncRef.current;
+      if (state.mapId !== activeMapId) {
+        swapWorldMap(state.mapId);
+      }
 
-      // 1. Sconce flicker
+      // 1. Sconce flicker + Friday Night blackout dimming
+      const blackoutMul = state.blackout ? 0.06 : 1;
       for (const sc of house.sconces) {
         const wave =
           Math.sin(elapsed * sc.flickerSpeed + sc.phase) * 0.14 +
           Math.sin(elapsed * sc.flickerSpeed * 2.7 + sc.phase * 1.3) * 0.08;
-        const factor = Math.max(0.55, 1 + wave);
+        const factor = Math.max(0.55, 1 + wave) * blackoutMul;
         sc.light.intensity = sc.baseIntensity * factor;
         sc.bulbMat.emissiveIntensity = 1.4 * factor;
+      }
+
+      // 1b. Sync dynamic world extras (broken props, keys, generators, tool pickups, bananas, shards)
+      for (const [pid, obj] of house.extras.propMeshes.entries()) {
+        obj.visible = !state.brokenProps.includes(pid);
+      }
+      const showKeys = state.activeMode === 'keys' || state.activeMode === 'friday_night';
+      for (const [kid, obj] of house.extras.keyMeshes.entries()) {
+        const k = state.keys.find((it) => it.id === kid);
+        obj.visible = Boolean(showKeys && k && !k.collected);
+        if (obj.visible) {
+          obj.rotation.y = elapsed * 1.8;
+        }
+      }
+      const showGens = state.activeMode === 'generators';
+      for (const [gid, gm] of house.extras.genMeshes.entries()) {
+        const g = state.generators.find((it) => it.id === gid);
+        gm.group.visible = Boolean(showGens && g);
+        if (g) {
+          gm.mat.color.setHex(g.on ? 0x22c55e : 0xef4444);
+          gm.mat.emissive.setHex(g.on ? 0x22c55e : 0xef4444);
+        }
+      }
+      for (const [tid, pm] of house.extras.pickupMeshes.entries()) {
+        const tp = state.toolPickups.find((it) => it.id === tid);
+        pm.visible = Boolean(state.toolsEnabled && tp && tp.available);
+        if (pm.visible) pm.rotation.y = elapsed * 2.0;
+      }
+      // Sync banana peels
+      const bananaIds = new Set(state.bananas.map((b) => b.id));
+      for (const b of state.bananas) {
+        house.extras.addBananaMesh(b.id, b.x, b.z);
+      }
+      for (const existingId of Array.from(house.extras.bananaMeshes.keys())) {
+        if (!bananaIds.has(existingId)) {
+          house.extras.removeBananaMesh(existingId);
+        }
+      }
+      // Drain shard bursts
+      while (state.pendingShardBursts.length > 0) {
+        const sb = state.pendingShardBursts.shift()!;
+        house.extras.spawnShards(sb.x, sb.y, sb.z, sb.material);
+      }
+      house.extras.updateShards(dt);
+
+      // Dynamic puzzle markers
+      for (const pz of state.puzzles) {
+        if (!house.extras.puzzleMeshes.has(pz.id)) {
+          const pg = new THREE.Group();
+          pg.position.set(pz.x, pz.y, pz.z);
+          const mat = new THREE.MeshStandardMaterial({
+            color: 0xf59e0b,
+            emissive: 0xd97706,
+            emissiveIntensity: 0.7,
+            roughness: 0.4,
+          });
+          const box = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.38, 0.14), mat);
+          pg.add(box);
+          house.extras.group.add(pg);
+          house.extras.puzzleMeshes.set(pz.id, { group: pg, mat });
+        }
+        const entry = house.extras.puzzleMeshes.get(pz.id)!;
+        entry.mat.color.setHex(pz.solved ? 0x22c55e : 0xf59e0b);
+        entry.mat.emissive.setHex(pz.solved ? 0x15803d : 0xd97706);
+        entry.group.visible = pz.kind === 'code' || pz.kind === 'sequence' || pz.kind === 'clock' || pz.kind === 'rhythm';
+
+        if (pz.secondaryPoints) {
+          for (const pt of pz.secondaryPoints) {
+            const pkey = `${pz.id}:${pt.id}`;
+            if (!house.extras.partMeshes.has(pkey)) {
+              const pmat = new THREE.MeshStandardMaterial({
+                color: 0x38bdf8,
+                emissive: 0x0284c7,
+                emissiveIntensity: 0.85,
+              });
+              const pm = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 10), pmat);
+              pm.position.set(pt.x, pt.y + 0.15, pt.z);
+              house.extras.group.add(pm);
+              house.extras.partMeshes.set(pkey, { puzzleId: pz.id, partId: pt.id, mesh: pm, mat: pmat });
+            }
+            const pr = house.extras.partMeshes.get(pkey)!;
+            pr.mesh.visible = !pz.solved && !pt.active;
+          }
+        }
       }
 
       // 2. Drift dust particles
@@ -978,7 +1389,7 @@ export function HorrorViewport({
         let renderZ = kin.z;
 
         if (isHiding && self?.hidingInWardrobeId) {
-          const w = WARDROBES.find((it) => it.id === self.hidingInWardrobeId);
+          const w = activeMap.wardrobes.find((it) => it.id === self.hidingInWardrobeId);
           if (w) {
             const inside = getWardrobeInsidePosition(w);
             if (!prevHiding) {
@@ -1100,6 +1511,7 @@ export function HorrorViewport({
               },
               FIXED_DT,
               state.doors,
+              activeMap,
             );
             if (jumped) {
               soundEngine.playJump();
@@ -1155,7 +1567,7 @@ export function HorrorViewport({
                 renderX,
                 0.05,
                 renderZ,
-                getFloorTypeAt(renderX, renderZ),
+                getFloorTypeForMap(activeMap, renderX, renderZ),
                 kin.sprinting,
                 true,
               );
@@ -1183,20 +1595,92 @@ export function HorrorViewport({
         const bobY = isHiding ? 0 : Math.sin(bobTime) * 0.038 * bobWeight;
         const bobX = isHiding ? 0 : Math.cos(bobTime * 0.5) * 0.016 * bobWeight;
 
+        // Banana slip trigger & camera spin wobble
+        if (!isHiding) {
+          for (const b of state.bananas) {
+            if (localSlippedBananas.has(b.id)) continue;
+            if (Math.hypot(renderX - b.x, renderZ - b.z) < 0.72 && kin.grounded) {
+              localSlippedBananas.add(b.id);
+              slipSpinTimer = 0.85;
+              soundEngine.playBananaSlip(renderX, 0.2, renderZ, true);
+              callbacksRef.current.onBananaSlip(b.id);
+              break;
+            }
+          }
+        }
+        if (state.pendingSlipSpin) {
+          state.pendingSlipSpin = false;
+          slipSpinTimer = 0.85;
+        }
+        let slipRoll = 0;
+        let slipDip = 0;
+        if (slipSpinTimer > 0) {
+          slipSpinTimer = Math.max(0, slipSpinTimer - dt);
+          slipRoll = Math.sin(slipSpinTimer * 18) * 0.35 * (slipSpinTimer / 0.85);
+          slipDip = -0.35 * Math.sin((slipSpinTimer / 0.85) * Math.PI);
+          localYaw += dt * 5.2 * (slipSpinTimer / 0.85);
+        }
+
+        // Dynamic reverb zone update (stronger echo in corridors)
+        const nextZone = getReverbZoneForMap(activeMap, camX, camZ);
+        if (nextZone !== lastReverbZone) {
+          lastReverbZone = nextZone;
+          soundEngine.setReverbZone(nextZone);
+          callbacksRef.current.onReverbZoneChange(nextZone);
+        }
+
+        // Mirror scare check (client-only, cooldown >= 2 minutes, no blood)
+        if (!isHiding && now - lastMirrorScareAt > 120_000) {
+          const fwdX = -Math.sin(localYaw);
+          const fwdZ = -Math.cos(localYaw);
+          let staringMirror = false;
+          for (const m of house.extras.mirrors) {
+            const dx = m.def.x - camX;
+            const dz = m.def.z - camZ;
+            const dist = Math.hypot(dx, dz);
+            if (dist < 3.6) {
+              const dot = (dx * fwdX + dz * fwdZ) / Math.max(0.01, dist);
+              if (dot > 0.72) {
+                staringMirror = true;
+                break;
+              }
+            }
+          }
+          if (staringMirror) {
+            mirrorStareAccum += dt;
+            if (mirrorStareAccum > 1.8 && !mirrorArmed && Math.random() < 0.35 * dt) {
+              mirrorArmed = true;
+              mirrorArmedYaw = localYaw;
+            }
+          } else {
+            mirrorStareAccum = Math.max(0, mirrorStareAccum - dt * 0.6);
+          }
+          if (mirrorArmed && Math.abs(angleDiff(localYaw, mirrorArmedYaw)) > 1.35) {
+            mirrorArmed = false;
+            lastMirrorScareAt = now;
+            soundEngine.playMirrorSting();
+            callbacksRef.current.onMirrorScare();
+          }
+        }
+
         camera.position.set(
           camX + Math.cos(localYaw) * bobX,
-          camY + bobY,
+          camY + bobY + slipDip,
           camZ - Math.sin(localYaw) * bobX,
         );
-        camera.rotation.set(localPitch, localYaw, 0, 'YXZ');
+        camera.rotation.set(localPitch, localYaw, slipRoll, 'YXZ');
 
         // Smooth handheld flashlight follow
         const modeDef = getModeDefinition(state.activeMode);
         const blindActive = modeDef.blindVisionEnabled && state.blindVisionPreview;
         const fogExp = scene.fog as THREE.FogExp2;
-        const targetFog = blindActive ? modeDef.blindVisionFogDensity : 0.082;
-        const targetExposure = blindActive ? modeDef.blindVisionExposure : 1.08;
-        const targetHemi = blindActive ? 0.05 : 0.42;
+        const targetFog = blindActive
+          ? modeDef.blindVisionFogDensity
+          : state.blackout
+            ? 0.145
+            : activeMap.atmosphere.fogDensity;
+        const targetExposure = blindActive ? modeDef.blindVisionExposure : state.blackout ? 0.55 : 1.08;
+        const targetHemi = blindActive ? 0.05 : state.blackout ? 0.08 : activeMap.atmosphere.hemiIntensity;
 
         fogExp.density = THREE.MathUtils.damp(fogExp.density, targetFog, 6, dt);
         renderer.toneMappingExposure = THREE.MathUtils.damp(
@@ -1346,8 +1830,29 @@ export function HorrorViewport({
             walkW: 0,
             runW: 0,
             airW: 0,
+            emoteSprite: null,
+            emoteKey: '',
           };
           remoteRigs.set(id, entry);
+        }
+
+        // Update floating emote sprite above player
+        const activeEmote = p.emote || '';
+        if (activeEmote !== entry.emoteKey) {
+          if (entry.emoteSprite) {
+            entry.rig.group.remove(entry.emoteSprite);
+            entry.emoteSprite.material.map?.dispose();
+            entry.emoteSprite.material.dispose();
+            entry.emoteSprite = null;
+          }
+          entry.emoteKey = activeEmote;
+          if (activeEmote) {
+            const em = EMOTE_LIST.find((it) => it.id === activeEmote);
+            if (em) {
+              entry.emoteSprite = makeEmojiSprite(em.emoji);
+              entry.rig.group.add(entry.emoteSprite);
+            }
+          }
         }
 
         const visible = !p.hidingInWardrobeId;
@@ -1407,7 +1912,7 @@ export function HorrorViewport({
               entry.x,
               0.05,
               entry.z,
-              getFloorTypeAt(entry.x, entry.z),
+              getFloorTypeForMap(activeMap, entry.x, entry.z),
               p.sprinting,
               false,
             );
@@ -1429,6 +1934,11 @@ export function HorrorViewport({
 
       for (const [id, entry] of remoteRigs.entries()) {
         if (!seen.has(id)) {
+          if (entry.emoteSprite) {
+            entry.emoteSprite.material.map?.dispose();
+            entry.emoteSprite.material.dispose();
+            entry.emoteSprite = null;
+          }
           scene.remove(entry.rig.group);
           entry.rig.dispose();
           remoteRigs.delete(id);
@@ -1469,6 +1979,11 @@ export function HorrorViewport({
       document.removeEventListener('pointerlockchange', onPointerLockChange);
 
       for (const entry of remoteRigs.values()) {
+        if (entry.emoteSprite) {
+          entry.emoteSprite.material.map?.dispose();
+          entry.emoteSprite.material.dispose();
+          entry.emoteSprite = null;
+        }
         scene.remove(entry.rig.group);
         entry.rig.dispose();
       }

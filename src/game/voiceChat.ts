@@ -22,6 +22,9 @@ interface PeerEntry {
   state: VoicePeerState;
   retryTimer: number | null;
   retries: number;
+  remoteSource: MediaStreamAudioSourceNode | null;
+  remoteGain: GainNode | null;
+  remoteStreamId: string | null;
 }
 
 /**
@@ -46,6 +49,12 @@ export class VoiceChatManager {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private timeData: Uint8Array<ArrayBuffer> | null = null;
   private levelRaf = 0;
+
+  // Separate playback-only context for remote voice echo/reverb (never touches mic analyser)
+  private playbackCtx: AudioContext | null = null;
+  private playbackConvolver: ConvolverNode | null = null;
+  private playbackWetGain: GainNode | null = null;
+  private reverbZone: 'room' | 'corridor' | 'outdoor' = 'room';
 
   private selfId: string | null = null;
   private micEnabled = false;
@@ -157,10 +166,54 @@ export class VoiceChatManager {
       peer.audio.muted = deafened;
       if (deafened) {
         peer.audio.volume = 0;
+        if (peer.remoteGain && this.playbackCtx) {
+          peer.remoteGain.gain.setTargetAtTime(0, this.playbackCtx.currentTime, 0.04);
+        }
       }
     }
     if (!deafened) {
       this.unlockPlayback();
+    }
+  }
+
+  private ensurePlaybackReverb(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.playbackCtx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      const ctx = new AudioCtx();
+      const convolver = ctx.createConvolver();
+      const len = Math.floor(ctx.sampleRate * 1.6);
+      const impulse = ctx.createBuffer(2, len, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = impulse.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.7);
+        }
+      }
+      convolver.buffer = impulse;
+
+      const wet = ctx.createGain();
+      wet.gain.value =
+        this.reverbZone === 'corridor' ? 0.48 : this.reverbZone === 'outdoor' ? 0.06 : 0.16;
+      convolver.connect(wet);
+      wet.connect(ctx.destination);
+
+      this.playbackCtx = ctx;
+      this.playbackConvolver = convolver;
+      this.playbackWetGain = wet;
+    }
+    return this.playbackCtx;
+  }
+
+  setReverbZone(zone: 'room' | 'corridor' | 'outdoor'): void {
+    if (this.reverbZone === zone) return;
+    this.reverbZone = zone;
+    if (this.playbackCtx && this.playbackWetGain) {
+      const wet = zone === 'corridor' ? 0.48 : zone === 'outdoor' ? 0.06 : 0.16;
+      this.playbackWetGain.gain.setTargetAtTime(wet, this.playbackCtx.currentTime, 0.25);
     }
   }
 
@@ -341,6 +394,9 @@ export class VoiceChatManager {
       state: 'connecting',
       retryTimer: null,
       retries: 0,
+      remoteSource: null,
+      remoteGain: null,
+      remoteStreamId: null,
     };
     this.peers.set(peerId, entry);
 
@@ -365,6 +421,25 @@ export class VoiceChatManager {
       void audio.play().catch(() => {
         // Unlocked on next user gesture via onGestureUnlock
       });
+
+      // Route a playback-only reverb tail for remote voice (audio element handles direct dry signal cleanly)
+      const pCtx = this.ensurePlaybackReverb();
+      if (pCtx && this.playbackConvolver && entry.remoteStreamId !== stream.id) {
+        try {
+          entry.remoteSource?.disconnect();
+          entry.remoteGain?.disconnect();
+          const src = pCtx.createMediaStreamSource(stream);
+          const g = pCtx.createGain();
+          g.gain.value = this.deafened ? 0 : 0.7;
+          src.connect(g);
+          g.connect(this.playbackConvolver);
+          entry.remoteSource = src;
+          entry.remoteGain = g;
+          entry.remoteStreamId = stream.id;
+        } catch {
+          // Keep clean dry <audio> playback if browser restricts WebAudio stream routing
+        }
+      }
     };
 
     pc.onicecandidate = (ev) => {
@@ -556,28 +631,36 @@ export class VoiceChatManager {
     const me = this.selfId ? players.find((p) => p.id === this.selfId) : undefined;
     for (const [peerId, peer] of this.peers.entries()) {
       peer.audio.muted = false;
+      let vol = 1;
       if (inLobby || !me) {
-        peer.audio.volume = 1;
-        continue;
-      }
-      const other = players.find((p) => p.id === peerId);
-      if (!other) {
-        peer.audio.volume = 0;
-        continue;
-      }
-      const dist = Math.hypot(me.x - other.x, me.z - other.z);
-      if (dist <= FULL_VOL_DIST) {
-        peer.audio.volume = 1;
-      } else if (dist >= MAX_HEAR_DIST) {
-        peer.audio.volume = 0;
+        vol = 1;
       } else {
-        const t = 1 - (dist - FULL_VOL_DIST) / (MAX_HEAR_DIST - FULL_VOL_DIST);
-        peer.audio.volume = Math.max(0, Math.min(1, t * t));
+        const other = players.find((p) => p.id === peerId);
+        if (!other) {
+          vol = 0;
+        } else {
+          const dist = Math.hypot(me.x - other.x, me.z - other.z);
+          if (dist <= FULL_VOL_DIST) {
+            vol = 1;
+          } else if (dist >= MAX_HEAR_DIST) {
+            vol = 0;
+          } else {
+            const t = 1 - (dist - FULL_VOL_DIST) / (MAX_HEAR_DIST - FULL_VOL_DIST);
+            vol = Math.max(0, Math.min(1, t * t));
+          }
+        }
+      }
+      peer.audio.volume = vol;
+      if (peer.remoteGain && this.playbackCtx) {
+        peer.remoteGain.gain.setTargetAtTime(vol * 0.72, this.playbackCtx.currentTime, 0.08);
       }
     }
   }
 
   unlockPlayback(): void {
+    if (this.playbackCtx && this.playbackCtx.state === 'suspended') {
+      void this.playbackCtx.resume().catch(() => {});
+    }
     for (const peer of this.peers.values()) {
       if (peer.audio.srcObject && peer.audio.paused) {
         void peer.audio.play().catch(() => {});
@@ -594,6 +677,8 @@ export class VoiceChatManager {
       entry.retryTimer = null;
     }
     try {
+      entry.remoteSource?.disconnect();
+      entry.remoteGain?.disconnect();
       entry.pc.close();
     } catch {
       // ignore
@@ -631,6 +716,12 @@ export class VoiceChatManager {
       void this.audioCtx.close();
       this.audioCtx = null;
     }
+    if (this.playbackCtx) {
+      void this.playbackCtx.close();
+      this.playbackCtx = null;
+    }
+    this.playbackConvolver = null;
+    this.playbackWetGain = null;
     if (this.localStream) {
       for (const t of this.localStream.getTracks()) {
         t.stop();

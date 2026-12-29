@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from '../shared/protocol';
+import type { ClientMessage, DefenseToolId, ServerMessage } from '../shared/protocol';
 
 export type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 
@@ -138,19 +138,19 @@ export class GameSocket {
     };
   }
 
-  createRoom(name: string): void {
+  createRoom(name: string, tool?: DefenseToolId): void {
     const clean = name.trim() || 'لاعب';
     this.activeSession = { code: '', name: clean };
     this.pendingRejoin = false;
-    this.send({ type: 'room:create', name: clean });
+    this.send({ type: 'room:create', name: clean, tool });
   }
 
-  joinRoom(rawCode: string, name: string): void {
+  joinRoom(rawCode: string, name: string, tool?: DefenseToolId): void {
     const code = rawCode.trim().toUpperCase();
     const clean = name.trim() || 'لاعب';
     this.setActiveSession(code, clean);
     this.pendingRejoin = false;
-    this.send({ type: 'room:join', code, name: clean });
+    this.send({ type: 'room:join', code, name: clean, tool });
   }
 
   leaveRoom(): void {

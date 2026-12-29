@@ -36,6 +36,10 @@ export type SoundKey = keyof typeof SOUND_FILES;
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private dryGain: GainNode | null = null;
+  private wetGain: GainNode | null = null;
+  private convolver: ConvolverNode | null = null;
+  private reverbZone: 'room' | 'corridor' | 'outdoor' = 'room';
   private noiseBuffer: AudioBuffer | null = null;
   private ambienceGain: GainNode | null = null;
   private ambienceSource: AudioBufferSourceNode | null = null;
@@ -91,6 +95,22 @@ class SoundEngine {
       master.connect(this.ctx.destination);
       this.masterGain = master;
 
+      // Playback-only reverb send bus (stronger in corridors, never touches mic metering)
+      const dry = this.ctx.createGain();
+      dry.gain.value = 1.0;
+      dry.connect(master);
+      this.dryGain = dry;
+
+      const convolver = this.ctx.createConvolver();
+      convolver.buffer = this.createImpulseResponse(this.ctx, 1.9, 2.8);
+      this.convolver = convolver;
+
+      const wet = this.ctx.createGain();
+      wet.gain.value = 0.22;
+      convolver.connect(wet);
+      wet.connect(master);
+      this.wetGain = wet;
+
       // Pre-generate 1.5s white noise buffer reused for procedural fallbacks
       const len = Math.floor(this.ctx.sampleRate * 1.5);
       const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
@@ -103,6 +123,32 @@ class SoundEngine {
       this.startProceduralAmbience();
     }
     return this.ctx;
+  }
+
+  private createImpulseResponse(ctx: AudioContext, durationSec: number, decay: number): AudioBuffer {
+    const length = Math.max(1, Math.floor(ctx.sampleRate * durationSec));
+    const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      for (let i = 0; i < length; i++) {
+        const t = i / length;
+        const env = Math.pow(1 - t, decay);
+        data[i] = (Math.random() * 2 - 1) * env;
+      }
+    }
+    return impulse;
+  }
+
+  setReverbZone(zone: 'room' | 'corridor' | 'outdoor'): void {
+    if (this.reverbZone === zone) return;
+    this.reverbZone = zone;
+    if (!this.ctx || !this.wetGain) return;
+    const wetTarget = zone === 'corridor' ? 0.56 : zone === 'outdoor' ? 0.1 : 0.22;
+    this.wetGain.gain.setTargetAtTime(wetTarget, this.ctx.currentTime, 0.25);
+  }
+
+  getReverbZone(): 'room' | 'corridor' | 'outdoor' {
+    return this.reverbZone;
   }
 
   private startProceduralAmbience(): void {
@@ -444,7 +490,10 @@ class SoundEngine {
     } else {
       (panner as PannerNode & { setPosition: (x: number, y: number, z: number) => void }).setPosition(x, y, z);
     }
-    panner.connect(this.masterGain);
+    panner.connect(this.dryGain ?? this.masterGain);
+    if (this.convolver) {
+      panner.connect(this.convolver);
+    }
 
     return {
       input: panner,
@@ -848,6 +897,261 @@ class SoundEngine {
     }, 1150);
 
     return true;
+  }
+
+  playBananaSlip(x: number, y: number, z: number, isLocal = true): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || this.muted) return;
+    const dest = this.createDestination(!isLocal, x, y, z, 1.8, 22);
+    if (!dest) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(620, now);
+    osc.frequency.exponentialRampToValueAtTime(1400, now + 0.14);
+    osc.frequency.exponentialRampToValueAtTime(220, now + 0.34);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.28, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    osc.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 0.4);
+    window.setTimeout(dest.cleanup, 520);
+  }
+
+  playAlarmRing(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || this.muted) return;
+    const dest = this.createDestination(true, x, y, z, 2.5, 32);
+    if (!dest) return;
+    const now = ctx.currentTime;
+    for (let i = 0; i < 6; i++) {
+      const t = now + i * 0.18;
+      const osc = ctx.createOscillator();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(i % 2 === 0 ? 1180 : 1480, t);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.18, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(g);
+      g.connect(dest.input);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    }
+    window.setTimeout(dest.cleanup, 1300);
+  }
+
+  playPanClang(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || this.muted) return;
+    const dest = this.createDestination(true, x, y, z, 2.0, 26);
+    if (!dest) return;
+    const now = ctx.currentTime;
+    const freqs = [340, 725, 1140, 1890];
+    for (const f of freqs) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.92, now + 0.55);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.22 / (f / 340), now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+      osc.connect(g);
+      g.connect(dest.input);
+      osc.start(now);
+      osc.stop(now + 0.62);
+    }
+    window.setTimeout(dest.cleanup, 800);
+  }
+
+  playWaterSpray(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
+    const dest = this.createDestination(true, x, y, z, 1.8, 22);
+    if (!dest) return;
+    const now = ctx.currentTime;
+    const nSrc = ctx.createBufferSource();
+    nSrc.buffer = this.noiseBuffer;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1900, now);
+    bp.frequency.linearRampToValueAtTime(3200, now + 0.35);
+    bp.Q.value = 1.6;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.28, now + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    nSrc.connect(bp);
+    bp.connect(g);
+    g.connect(dest.input);
+    nSrc.start(now, 0, 0.52);
+    window.setTimeout(dest.cleanup, 650);
+  }
+
+  playMirrorSting(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    // Non-bloody eerie harmonic sting for mirror scare
+    const freqs = [196, 207.65, 587.33];
+    for (const f of freqs) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.72, now + 0.85);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(1400, now);
+      lp.frequency.exponentialRampToValueAtTime(320, now + 0.85);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.12, now + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
+      osc.connect(lp);
+      lp.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.92);
+    }
+  }
+
+  playPuzzleSolve(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const notes = [440, 554.37, 659.25, 880];
+    notes.forEach((f, i) => {
+      const t = now + i * 0.11;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, t);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.2, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(g);
+      g.connect(this.masterGain!);
+      osc.start(t);
+      osc.stop(t + 0.48);
+    });
+  }
+
+  playPuzzleWrong(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(160, now);
+    osc.frequency.linearRampToValueAtTime(118, now + 0.25);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.16, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.32);
+  }
+
+  playKeyPickup(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const notes = [1046.5, 1318.5];
+    notes.forEach((f, i) => {
+      const t = now + i * 0.08;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, t);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.16, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+      osc.connect(g);
+      g.connect(this.masterGain!);
+      osc.start(t);
+      osc.stop(t + 0.34);
+    });
+  }
+
+  playGeneratorStart(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || this.muted) return;
+    const dest = this.createDestination(true, x, y, z, 2.5, 30);
+    if (!dest) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(48, now);
+    osc.frequency.exponentialRampToValueAtTime(132, now + 0.65);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 320;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.24, now + 0.25);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.1);
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 1.15);
+    window.setTimeout(dest.cleanup, 1300);
+  }
+
+  playEmotePop(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(380, now);
+    osc.frequency.exponentialRampToValueAtTime(760, now + 0.08);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.11, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.12);
+  }
+
+  playPianoNote(noteIdx: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const scale = [261.63, 293.66, 329.63, 392.0, 440.0];
+    const freq = scale[Math.abs(noteIdx) % scale.length];
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.24, now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.7);
+  }
+
+  playBlackout(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(220, now);
+    osc.frequency.exponentialRampToValueAtTime(34, now + 0.65);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.26, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.75);
   }
 }
 

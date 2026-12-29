@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Flashlight, FlashlightOff, Footprints, Hand } from 'lucide-react';
+import { ArrowUp, Flashlight, FlashlightOff, Footprints, Hand, Smile } from 'lucide-react';
 import type { InputBridge, InteractionPrompt } from '../game/HorrorViewport';
+import { EMOTE_LIST, type EmoteId } from '../shared/protocol';
 
 interface MobileControlsProps {
   inputBridgeRef: React.MutableRefObject<InputBridge>;
   flashlightOn: boolean;
   battery: number;
   prompt: InteractionPrompt | null;
+  toolsEnabled?: boolean;
+  toolEmoji?: string;
+  toolCharges?: number;
 }
 
 const MAX_R = 46;
@@ -17,6 +21,9 @@ export function MobileControls({
   flashlightOn,
   battery,
   prompt,
+  toolsEnabled = false,
+  toolEmoji = '⏰',
+  toolCharges = 0,
 }: MobileControlsProps) {
   const joyPointerId = useRef<number | null>(null);
   const joyOriginRef = useRef<{ x: number; y: number } | null>(null);
@@ -27,6 +34,7 @@ export function MobileControls({
   const [joyOrigin, setJoyOrigin] = useState<{ x: number; y: number } | null>(null);
   const [knob, setKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [sprintLocked, setSprintLocked] = useState(false);
+  const [emoteOpen, setEmoteOpen] = useState(false);
 
   // Never leave player stuck moving/sprinting if controls unmount
   useEffect(() => {
@@ -189,6 +197,28 @@ export function MobileControls({
           bottom: 'max(1.25rem, env(safe-area-inset-bottom))',
         }}
       >
+        {/* Quick emote tray */}
+        {emoteOpen && (
+          <div className="flex items-center gap-1.5 rounded-full border border-stone-600/60 bg-[#0b0c0e]/92 px-2 py-1.5 shadow-lg">
+            {EMOTE_LIST.map((em) => (
+              <button
+                key={em.id}
+                type="button"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  inputBridgeRef.current.triggerEmote(em.id as EmoteId);
+                  setEmoteOpen(false);
+                }}
+                className="touch-btn flex h-10 w-10 items-center justify-center rounded-full bg-stone-800/80 text-lg active:scale-90"
+                aria-label={em.labelAr}
+              >
+                {em.emoji}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Contextual Interact button directly above primary Jump thumb spot */}
         {prompt && (
           <button
@@ -207,6 +237,57 @@ export function MobileControls({
             </span>
           </button>
         )}
+
+        {/* Utility row: Tool, Banana, Emote */}
+        <div className="flex items-center gap-2">
+          {toolsEnabled && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                inputBridgeRef.current.triggerToolUse();
+              }}
+              className={`touch-btn flex h-11 items-center justify-center gap-1 rounded-full border px-3 text-xs font-bold shadow-lg active:scale-95 ${
+                toolCharges > 0
+                  ? 'border-amber-400/65 bg-[#1a140b]/88 text-amber-100'
+                  : 'border-stone-700/60 bg-[#0b0c0e]/75 text-stone-500'
+              }`}
+              aria-label="استخدم الأداة"
+            >
+              <span>{toolEmoji}</span>
+              <span className="font-mono-code tabular-nums">{toolCharges}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              inputBridgeRef.current.triggerBanana();
+            }}
+            className="touch-btn flex h-11 w-11 items-center justify-center rounded-full border border-yellow-500/50 bg-[#1a170a]/86 text-base shadow-lg active:scale-95"
+            aria-label="ارمي قشرة موز"
+          >
+            🍌
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setEmoteOpen((v) => !v);
+            }}
+            className={`touch-btn flex h-11 w-11 items-center justify-center rounded-full border shadow-lg active:scale-95 ${
+              emoteOpen
+                ? 'border-sky-400/75 bg-sky-950/85 text-sky-100'
+                : 'border-stone-500/45 bg-[#0b0c0e]/82 text-stone-200'
+            }`}
+            aria-label="إيموشن"
+          >
+            <Smile className="h-4 w-4" />
+          </button>
+        </div>
 
         {/* Secondary row: Flashlight + Sprint toggle */}
         <div className="flex items-center gap-3">

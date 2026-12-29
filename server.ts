@@ -7,15 +7,18 @@ import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   DOOR_INTERACT_DIST,
-  DOORS,
   PLAYER_RADIUS,
-  SPAWN_POINTS,
   WARDROBE_INTERACT_DIST,
-  WARDROBES,
   getWardrobeFrontPosition,
   getWardrobeInsidePosition,
-  resolveCircleCollisions,
 } from './src/shared/houseMap.ts';
+import {
+  getMapDefinition,
+  isValidMapId,
+  resolveCircleCollisionsForMap,
+  type MapDefinition,
+  type MapId,
+} from './src/shared/maps/index.ts';
 import {
   getModeDefinition,
   isValidModeSelection,
@@ -33,11 +36,28 @@ import {
   ROUND_SONG_DELAY_MS,
   ROUND_SONG_DURATION_MS,
   ROUND_SONG_URL,
+  TOOL_MAX_CHARGES,
+  type BananaState,
   type ClientMessage,
+  type DefenseToolId,
+  type EmoteId,
+  type EndRoundSummary,
+  type GeneratorState,
+  type KeyState,
+  type PlayerRoundAward,
   type PlayerSnapshot,
+  type ReplayFrame,
   type RoomSnapshot,
   type ServerMessage,
+  type ToolPickupState,
 } from './src/shared/protocol.ts';
+import {
+  DUAL_BUTTON_HOLD_MS,
+  createPuzzlesForMap,
+  toPuzzlePublicState,
+  validatePuzzleSubmission,
+  type PuzzleServerState,
+} from './src/shared/puzzles/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +66,20 @@ const PORT = Number(process.env.PORT || 3000);
 const TICK_RATE = 30;
 const TICK_DT = 1 / TICK_RATE;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const VALID_TOOLS = new Set<DefenseToolId>(['alarm', 'pan', 'water_gun']);
+const VALID_EMOTES = new Set<EmoteId>(['wave', 'laugh', 'scared', 'point']);
+
+interface PlayerStats {
+  slips: number;
+  bananasThrown: number;
+  propsBroken: number;
+  puzzlesSolved: number;
+  emotesSent: number;
+  hideSeconds: number;
+  mirrorScares: number;
+  keysFound: number;
+  generatorsOn: number;
+}
 
 interface ServerPlayer {
   id: string;
@@ -73,17 +107,50 @@ interface ServerPlayer {
   lastBudgetRefill: number;
   lastSprintWaveAt: number;
   lastVoiceWaveAt: number;
+  tool: DefenseToolId;
+  toolCharges: number;
+  emote: EmoteId | null;
+  emoteUntil: number;
+  isSeeker: boolean;
+  found: boolean;
+  hideStartedAt: number | null;
+  stats: PlayerStats;
 }
 
 interface ServerRoom {
   code: string;
   hostId: string;
-  phase: 'lobby' | 'exploring';
+  phase: 'lobby' | 'exploring' | 'ended';
+  mapId: MapId;
   modeSelection: GameModeSelection;
   activeMode: GameModeId;
+  toolsEnabled: boolean;
+  blackout: boolean;
+  nextBlackoutToggleAt: number | null;
+  nextKeyRelocateAt: number | null;
   players: Map<string, ServerPlayer>;
   doors: Record<string, boolean>;
   wardrobesOccupied: Record<string, string>;
+  brokenProps: Set<string>;
+  bananas: BananaState[];
+  keys: KeyState[];
+  keysCollected: number;
+  keysRequired: number;
+  generators: GeneratorState[];
+  generatorsOn: number;
+  generatorsRequired: number;
+  toolPickups: ToolPickupState[];
+  puzzles: PuzzleServerState[];
+  seekerId: string | null;
+  hideSeekPhase: 'hiding' | 'seeking' | null;
+  hideSeekEndsAt: number | null;
+  exitUnlocked: boolean;
+  roundStartedAt: number;
+  endSummary: EndRoundSummary | null;
+  replayRing: ReplayFrame[];
+  lastReplaySampleAt: number;
+  lastClip: ReplayFrame[];
+  lastClipTitleAr: string;
   dirtyTick: boolean;
   songTriggerAt: number | null;
   songStartedAt: number | null;
@@ -94,6 +161,26 @@ const clientRoomMap = new Map<WebSocket, { roomCode: string; playerId: string }>
 const wsAssignedCode = new Map<WebSocket, string>();
 const reservedCodes = new Map<string, number>();
 const emptyRoomTimers = new Map<string, NodeJS.Timeout>();
+
+function emptyStats(): PlayerStats {
+  return {
+    slips: 0,
+    bananasThrown: 0,
+    propsBroken: 0,
+    puzzlesSolved: 0,
+    emotesSent: 0,
+    hideSeconds: 0,
+    mirrorScares: 0,
+    keysFound: 0,
+    generatorsOn: 0,
+  };
+}
+
+function sanitizeTool(raw: unknown): DefenseToolId {
+  return typeof raw === 'string' && VALID_TOOLS.has(raw as DefenseToolId)
+    ? (raw as DefenseToolId)
+    : 'alarm';
+}
 
 function clearEmptyRoomTimer(code: string): void {
   const t = emptyRoomTimers.get(code);
@@ -168,6 +255,12 @@ function toPlayerSnapshot(p: ServerPlayer): PlayerSnapshot {
     flashlightOn: p.flashlightOn,
     hidingInWardrobeId: p.hidingInWardrobeId,
     lastSeq: p.lastSeq,
+    tool: p.tool,
+    toolCharges: p.toolCharges,
+    emote: p.emote && p.emoteUntil > Date.now() ? p.emote : null,
+    emoteUntil: p.emoteUntil,
+    isSeeker: p.isSeeker,
+    found: p.found,
   };
 }
 
@@ -179,11 +272,14 @@ function emitSoundWave(
   z: number,
   intensity = 1,
   ownerId?: string,
+  force = false,
 ): void {
   const mode = getModeDefinition(room.activeMode);
-  if (!mode.soundWavesEnabled) return;
+  if (!force && !mode.soundWavesEnabled) return;
   const rule = mode.sounds[source];
-  if (!rule || !rule.enabled) return;
+  const maxRadius = rule && rule.enabled ? rule.maxRadius : source === 'door' ? 10 : 8;
+  const duration = rule && rule.enabled ? rule.duration : 1.3;
+  const color = rule && rule.enabled ? rule.color : '#f59e0b';
 
   const clampedIntensity = clamp(intensity, 0.25, 1.0);
   const wave: SoundWaveEvent = {
@@ -192,38 +288,270 @@ function emitSoundWave(
     x: Number(x.toFixed(2)),
     y: Number(y.toFixed(2)),
     z: Number(z.toFixed(2)),
-    maxRadius: Number((rule.maxRadius * (0.65 + clampedIntensity * 0.35)).toFixed(2)),
-    duration: rule.duration,
+    maxRadius: Number((maxRadius * (0.65 + clampedIntensity * 0.35)).toFixed(2)),
+    duration,
     intensity: Number(clampedIntensity.toFixed(2)),
-    color: rule.color,
+    color,
     ownerId,
   };
   broadcast(room, { type: 'sound:wave', wave });
 }
 
+function getRoomMap(room: ServerRoom): MapDefinition {
+  return getMapDefinition(room.mapId);
+}
+
+function createInitialDoors(map: MapDefinition): Record<string, boolean> {
+  const doors: Record<string, boolean> = {};
+  for (const d of map.doors) doors[d.id] = false;
+  return doors;
+}
+
+function createInitialKeys(map: MapDefinition, mode: GameModeId): { keys: KeyState[]; required: number } {
+  const required = mode === 'keys' || mode === 'friday_night' ? 3 : Math.min(3, map.keySpawns.length);
+  const shuffled = [...map.keySpawns].sort(() => Math.random() - 0.5);
+  const keys = shuffled.slice(0, required).map((k) => ({
+    id: k.id,
+    x: k.x,
+    y: k.y,
+    z: k.z,
+    labelAr: k.labelAr,
+    collected: false,
+  }));
+  return { keys, required };
+}
+
+function createInitialGenerators(map: MapDefinition): { generators: GeneratorState[]; required: number } {
+  const generators = map.generators.map((g) => ({
+    id: g.id,
+    x: g.x,
+    z: g.z,
+    labelAr: g.labelAr,
+    on: false,
+  }));
+  return { generators, required: Math.min(3, generators.length) };
+}
+
+function createInitialToolPickups(map: MapDefinition): ToolPickupState[] {
+  const shuffled = [...map.toolPickups].sort(() => Math.random() - 0.5);
+  return shuffled.map((t) => ({ id: t.id, x: t.x, z: t.z, available: true }));
+}
+
 function toRoomSnapshot(room: ServerRoom): RoomSnapshot {
+  const now = Date.now();
   return {
     code: room.code,
     hostId: room.hostId,
     phase: room.phase,
+    mapId: room.mapId,
     modeSelection: room.modeSelection,
     activeMode: room.activeMode,
+    toolsEnabled: room.toolsEnabled,
+    blackout: room.blackout,
     players: Array.from(room.players.values()).map(toPlayerSnapshot),
     doors: { ...room.doors },
     wardrobesOccupied: { ...room.wardrobesOccupied },
+    brokenProps: Array.from(room.brokenProps),
+    bananas: room.bananas,
+    keys: room.keys,
+    keysCollected: room.keysCollected,
+    keysRequired: room.keysRequired,
+    generators: room.generators,
+    generatorsOn: room.generatorsOn,
+    generatorsRequired: room.generatorsRequired,
+    toolPickups: room.toolPickups,
+    puzzles: room.puzzles.map((p) => toPuzzlePublicState(p, now)),
+    seekerId: room.seekerId,
+    hideSeekPhase: room.hideSeekPhase,
+    hideSeekEndsAt: room.hideSeekEndsAt,
+    exitUnlocked: room.exitUnlocked,
+    endSummary: room.endSummary,
   };
 }
 
-function createInitialDoors(): Record<string, boolean> {
-  const doors: Record<string, boolean> = {};
-  for (const d of DOORS) {
-    doors[d.id] = false;
+function resetRoomForRound(room: ServerRoom, phase: 'lobby' | 'exploring'): void {
+  const map = getRoomMap(room);
+  const now = Date.now();
+  room.phase = phase;
+  room.doors = createInitialDoors(map);
+  room.wardrobesOccupied = {};
+  room.brokenProps.clear();
+  room.bananas = [];
+  room.blackout = false;
+  room.endSummary = null;
+  room.replayRing = [];
+  room.lastClip = [];
+  room.lastClipTitleAr = '';
+  room.roundStartedAt = now;
+  room.seekerId = null;
+  room.hideSeekPhase = null;
+  room.hideSeekEndsAt = null;
+  room.songStartedAt = null;
+
+  const { keys, required: keysReq } = createInitialKeys(map, room.activeMode);
+  room.keys = keys;
+  room.keysCollected = 0;
+  room.keysRequired = keysReq;
+
+  const { generators, required: gensReq } = createInitialGenerators(map);
+  room.generators = generators;
+  room.generatorsOn = 0;
+  room.generatorsRequired = gensReq;
+
+  room.toolPickups = createInitialToolPickups(map);
+  room.puzzles = createPuzzlesForMap(map.id);
+  room.exitUnlocked =
+    room.activeMode !== 'keys' &&
+    room.activeMode !== 'generators' &&
+    room.activeMode !== 'friday_night';
+
+  if (phase === 'exploring') {
+    room.songTriggerAt = now + ROUND_SONG_DELAY_MS;
+    if (room.activeMode === 'friday_night') {
+      room.nextBlackoutToggleAt = now + 22_000;
+      room.nextKeyRelocateAt = now + 35_000;
+    } else {
+      room.nextBlackoutToggleAt = null;
+      room.nextKeyRelocateAt = null;
+    }
+    if (room.activeMode === 'hide_seek' && room.players.size > 0) {
+      const list = Array.from(room.players.values());
+      const seeker = list[Math.floor(Math.random() * list.length)];
+      room.seekerId = seeker.id;
+      room.hideSeekPhase = 'hiding';
+      room.hideSeekEndsAt = now + 25_000;
+    }
+  } else {
+    room.songTriggerAt = null;
+    room.nextBlackoutToggleAt = null;
+    room.nextKeyRelocateAt = null;
   }
-  return doors;
+
+  let idx = 0;
+  for (const p of room.players.values()) {
+    const sp = map.spawnPoints[idx % map.spawnPoints.length];
+    idx++;
+    p.x = sp.x;
+    p.y = 0;
+    p.z = sp.z;
+    p.vx = 0;
+    p.vy = 0;
+    p.vz = 0;
+    p.yaw = sp.yaw;
+    p.pitch = 0;
+    p.grounded = true;
+    p.moving = false;
+    p.sprinting = false;
+    p.hidingInWardrobeId = null;
+    p.hideStartedAt = null;
+    p.toolCharges = TOOL_MAX_CHARGES[p.tool];
+    p.emote = null;
+    p.emoteUntil = 0;
+    p.isSeeker = room.seekerId === p.id;
+    p.found = false;
+    p.stats = emptyStats();
+  }
+  room.dirtyTick = true;
 }
 
-function pickSpawn(playerIndex: number): { x: number; z: number; yaw: number } {
-  return SPAWN_POINTS[playerIndex % SPAWN_POINTS.length];
+function captureReplayClip(room: ServerRoom, label: string): void {
+  const frames = room.replayRing.slice(-20);
+  if (frames.length > 0) {
+    frames[frames.length - 1] = { ...frames[frames.length - 1], eventLabel: label };
+    room.lastClip = frames;
+    room.lastClipTitleAr = label;
+  }
+}
+
+function buildAwards(room: ServerRoom): PlayerRoundAward[] {
+  const now = Date.now();
+  const list = Array.from(room.players.values());
+  for (const p of list) {
+    if (p.hideStartedAt) {
+      p.stats.hideSeconds += Math.round((now - p.hideStartedAt) / 1000);
+      p.hideStartedAt = null;
+    }
+  }
+
+  return list.map((p) => {
+    const s = p.stats;
+    let titleAr = 'المستكشف الشجاع';
+    let subtitleAr = 'دخل المكان وطلع سليم';
+
+    if (s.slips >= 2) {
+      titleAr = 'ملك الزحلقة 🍌';
+      subtitleAr = `اتزحلق ${s.slips} مرات بقشر الموز`;
+    } else if (s.bananasThrown >= 2) {
+      titleAr = 'عمّ المقالب 😂';
+      subtitleAr = `رمى ${s.bananasThrown} قشر موز للصحاب`;
+    } else if (s.puzzlesSolved >= 1) {
+      titleAr = 'حلال الألغاز 🧠';
+      subtitleAr = `حل ${s.puzzlesSolved} لغز للمجموعة`;
+    } else if (s.mirrorScares >= 1) {
+      titleAr = 'خبير المرايات 🪞';
+      subtitleAr = `اتخض من المراية ${s.mirrorScares} مرة`;
+    } else if (s.hideSeconds >= 15) {
+      titleAr = 'بطل الدواليب 🚪';
+      subtitleAr = `قعد مستخبي ${s.hideSeconds} ثانية`;
+    } else if (s.propsBroken >= 2) {
+      titleAr = 'المكسرجي 💥';
+      subtitleAr = `كسر ${s.propsBroken} حاجات في المكان`;
+    } else if (s.emotesSent >= 3) {
+      titleAr = 'روح القعدة 👋';
+      subtitleAr = `عمل ${s.emotesSent} إيموشنات`;
+    } else if (s.keysFound >= 1) {
+      titleAr = 'صاحب المفاتيح 🔑';
+      subtitleAr = `جمع ${s.keysFound} مفتاح`;
+    } else if (s.generatorsOn >= 1) {
+      titleAr = 'باشمهندس النور ⚡';
+      subtitleAr = `شغّل ${s.generatorsOn} مولد`;
+    }
+
+    return {
+      playerId: p.id,
+      name: p.name,
+      color: p.color,
+      titleAr,
+      subtitleAr,
+      stats: { ...s },
+    };
+  });
+}
+
+function endRound(room: ServerRoom, reasonAr: string, won: boolean): void {
+  if (room.phase === 'ended') return;
+  room.phase = 'ended';
+  room.songTriggerAt = null;
+  room.nextBlackoutToggleAt = null;
+  room.nextKeyRelocateAt = null;
+
+  const summary: EndRoundSummary = {
+    reasonAr,
+    won,
+    durationSec: Math.max(1, Math.round((Date.now() - room.roundStartedAt) / 1000)),
+    awards: buildAwards(room),
+    replayClip: room.lastClip.length > 0 ? room.lastClip : room.replayRing.slice(-18),
+    replayEventTitleAr: room.lastClipTitleAr || 'ملخص آخر لحظات الجولة',
+  };
+  room.endSummary = summary;
+  broadcast(room, { type: 'room:ended', summary });
+}
+
+function checkExitUnlock(room: ServerRoom): boolean {
+  const prev = room.exitUnlocked;
+  if (room.activeMode === 'keys' || room.activeMode === 'friday_night') {
+    room.exitUnlocked = room.keysCollected >= room.keysRequired;
+  } else if (room.activeMode === 'generators') {
+    room.exitUnlocked = room.generatorsOn >= room.generatorsRequired;
+  }
+  if (!prev && room.exitUnlocked) {
+    broadcast(room, { type: 'room:notice', text: 'باب الخروج اتفتح! اجروا على المخرج!' });
+  }
+  return room.exitUnlocked;
+}
+
+function pickSpawn(map: MapDefinition, playerIndex: number): { x: number; z: number; yaw: number } {
+  return map.spawnPoints[playerIndex % map.spawnPoints.length];
 }
 
 function pickColor(room: ServerRoom): string {
@@ -280,6 +608,51 @@ function removeClientFromRoom(ws: WebSocket, immediateCleanup = false): void {
   room.dirtyTick = true;
 }
 
+function makePlayer(
+  ws: WebSocket,
+  name: string,
+  color: string,
+  spawn: { x: number; z: number; yaw: number },
+  tool: DefenseToolId,
+): ServerPlayer {
+  const now = Date.now();
+  return {
+    id: crypto.randomUUID(),
+    name,
+    color,
+    ws,
+    x: spawn.x,
+    y: 0,
+    z: spawn.z,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    yaw: spawn.yaw,
+    pitch: 0,
+    grounded: true,
+    coyoteTimer: 0,
+    jumpBufferTimer: 0,
+    moving: false,
+    sprinting: false,
+    flashlightOn: true,
+    hidingInWardrobeId: null,
+    lastSeq: 0,
+    lastInputAt: now,
+    simBudget: 0.25,
+    lastBudgetRefill: now,
+    lastSprintWaveAt: 0,
+    lastVoiceWaveAt: 0,
+    tool,
+    toolCharges: TOOL_MAX_CHARGES[tool],
+    emote: null,
+    emoteUntil: 0,
+    isSeeker: false,
+    found: false,
+    hideStartedAt: null,
+    stats: emptyStats(),
+  };
+}
+
 function handleClientMessage(ws: WebSocket, raw: string): void {
   let msg: ClientMessage;
   try {
@@ -289,9 +662,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     return;
   }
 
-  if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
-    return;
-  }
+  if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
   if (msg.type === 'net:ping') {
     sendJson(ws, { type: 'net:pong', sentAt: msg.sentAt, serverTime: Date.now() });
@@ -303,54 +674,55 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     const assigned = wsAssignedCode.get(ws);
     const code = assigned && !rooms.has(assigned) ? assigned : generateRoomCode();
     reservedCodes.delete(code);
-    const playerId = crypto.randomUUID();
-    const spawn = pickSpawn(0);
-    const now = Date.now();
-    const player: ServerPlayer = {
-      id: playerId,
-      name: sanitizeName(msg.name),
-      color: PLAYER_COLORS[0],
-      ws,
-      x: spawn.x,
-      y: 0,
-      z: spawn.z,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      yaw: spawn.yaw,
-      pitch: 0,
-      grounded: true,
-      coyoteTimer: 0,
-      jumpBufferTimer: 0,
-      moving: false,
-      sprinting: false,
-      flashlightOn: true,
-      hidingInWardrobeId: null,
-      lastSeq: 0,
-      lastInputAt: now,
-      simBudget: 0.25,
-      lastBudgetRefill: now,
-      lastSprintWaveAt: 0,
-      lastVoiceWaveAt: 0,
-    };
+
+    const map = getMapDefinition('house');
+    const spawn = pickSpawn(map, 0);
+    const player = makePlayer(ws, sanitizeName(msg.name), PLAYER_COLORS[0], spawn, sanitizeTool(msg.tool));
+    const { keys, required: keysReq } = createInitialKeys(map, 'classic');
+    const { generators, required: gensReq } = createInitialGenerators(map);
 
     const room: ServerRoom = {
       code,
-      hostId: playerId,
+      hostId: player.id,
       phase: 'lobby',
+      mapId: 'house',
       modeSelection: 'classic',
       activeMode: 'classic',
-      players: new Map([[playerId, player]]),
-      doors: createInitialDoors(),
+      toolsEnabled: true,
+      blackout: false,
+      nextBlackoutToggleAt: null,
+      nextKeyRelocateAt: null,
+      players: new Map([[player.id, player]]),
+      doors: createInitialDoors(map),
       wardrobesOccupied: {},
+      brokenProps: new Set(),
+      bananas: [],
+      keys,
+      keysCollected: 0,
+      keysRequired: keysReq,
+      generators,
+      generatorsOn: 0,
+      generatorsRequired: gensReq,
+      toolPickups: createInitialToolPickups(map),
+      puzzles: createPuzzlesForMap('house'),
+      seekerId: null,
+      hideSeekPhase: null,
+      hideSeekEndsAt: null,
+      exitUnlocked: true,
+      roundStartedAt: Date.now(),
+      endSummary: null,
+      replayRing: [],
+      lastReplaySampleAt: 0,
+      lastClip: [],
+      lastClipTitleAr: '',
       dirtyTick: false,
       songTriggerAt: null,
       songStartedAt: null,
     };
 
     rooms.set(code, room);
-    clientRoomMap.set(ws, { roomCode: code, playerId });
-    sendJson(ws, { type: 'room:joined', selfId: playerId, snapshot: toRoomSnapshot(room) });
+    clientRoomMap.set(ws, { roomCode: code, playerId: player.id });
+    sendJson(ws, { type: 'room:joined', selfId: player.id, snapshot: toRoomSnapshot(room) });
     return;
   }
 
@@ -369,47 +741,19 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     removeClientFromRoom(ws, true);
     clearEmptyRoomTimer(code);
     const wasEmpty = room.players.size === 0;
-    const playerId = crypto.randomUUID();
-    const spawn = pickSpawn(room.players.size);
-    const now = Date.now();
-    const player: ServerPlayer = {
-      id: playerId,
-      name: sanitizeName(msg.name),
-      color: pickColor(room),
-      ws,
-      x: spawn.x,
-      y: 0,
-      z: spawn.z,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      yaw: spawn.yaw,
-      pitch: 0,
-      grounded: true,
-      coyoteTimer: 0,
-      jumpBufferTimer: 0,
-      moving: false,
-      sprinting: false,
-      flashlightOn: true,
-      hidingInWardrobeId: null,
-      lastSeq: 0,
-      lastInputAt: now,
-      simBudget: 0.25,
-      lastBudgetRefill: now,
-      lastSprintWaveAt: 0,
-      lastVoiceWaveAt: 0,
-    };
+    const map = getRoomMap(room);
+    const spawn = pickSpawn(map, room.players.size);
+    const player = makePlayer(ws, sanitizeName(msg.name), pickColor(room), spawn, sanitizeTool(msg.tool));
 
-    room.players.set(playerId, player);
-    if (wasEmpty) {
-      room.hostId = playerId;
-    }
-    clientRoomMap.set(ws, { roomCode: code, playerId });
-    sendJson(ws, { type: 'room:joined', selfId: playerId, snapshot: toRoomSnapshot(room) });
+    room.players.set(player.id, player);
+    if (wasEmpty) room.hostId = player.id;
+    clientRoomMap.set(ws, { roomCode: code, playerId: player.id });
+    sendJson(ws, { type: 'room:joined', selfId: player.id, snapshot: toRoomSnapshot(room) });
+    const now = Date.now();
     if (room.songStartedAt !== null && now - room.songStartedAt < ROUND_SONG_DURATION_MS) {
       sendJson(ws, { type: 'round:song', startedAt: room.songStartedAt, url: ROUND_SONG_URL });
     }
-    broadcast(room, { type: 'player:joined', player: toPlayerSnapshot(player) }, playerId);
+    broadcast(room, { type: 'player:joined', player: toPlayerSnapshot(player) }, player.id);
     return;
   }
 
@@ -424,6 +768,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
   if (!room) return;
   const player = room.players.get(ref.playerId);
   if (!player) return;
+  const map = getRoomMap(room);
 
   switch (msg.type) {
     case 'room:setMode': {
@@ -439,14 +784,52 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       break;
     }
 
+    case 'room:setMap': {
+      if (room.hostId !== player.id || room.phase !== 'lobby') return;
+      if (!isValidMapId(msg.mapId)) return;
+      room.mapId = msg.mapId;
+      resetRoomForRound(room, 'lobby');
+      broadcast(room, { type: 'room:mapUpdated', mapId: room.mapId });
+      broadcast(room, { type: 'room:state', snapshot: toRoomSnapshot(room) });
+      break;
+    }
+
+    case 'room:setToolsEnabled': {
+      if (room.hostId !== player.id || room.phase !== 'lobby') return;
+      room.toolsEnabled = Boolean(msg.enabled);
+      broadcast(room, { type: 'room:toolsEnabledUpdated', enabled: room.toolsEnabled });
+      break;
+    }
+
+    case 'player:setTool': {
+      if (room.phase !== 'lobby') return;
+      const tool = sanitizeTool(msg.tool);
+      player.tool = tool;
+      player.toolCharges = TOOL_MAX_CHARGES[tool];
+      broadcast(room, { type: 'player:updated', player: toPlayerSnapshot(player) });
+      break;
+    }
+
     case 'room:start': {
-      if (room.hostId === player.id && room.phase !== 'exploring') {
+      if (room.hostId === player.id && room.phase === 'lobby') {
         room.activeMode = resolveModeSelection(room.modeSelection);
-        room.phase = 'exploring';
-        room.songTriggerAt = Date.now() + ROUND_SONG_DELAY_MS;
-        room.songStartedAt = null;
+        resetRoomForRound(room, 'exploring');
         broadcast(room, { type: 'room:state', snapshot: toRoomSnapshot(room) });
+        if (room.activeMode === 'hide_seek' && room.seekerId) {
+          const seekerName = room.players.get(room.seekerId)?.name ?? 'لاعب';
+          broadcast(room, {
+            type: 'room:notice',
+            text: `الباحث هو: ${seekerName}! قدامكم 25 ثانية تستخبوا!`,
+          });
+        }
       }
+      break;
+    }
+
+    case 'room:restart': {
+      if (room.hostId !== player.id) return;
+      resetRoomForRound(room, 'lobby');
+      broadcast(room, { type: 'room:state', snapshot: toRoomSnapshot(room) });
       break;
     }
 
@@ -494,7 +877,6 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
 
     case 'player:input': {
       const now = Date.now();
-      // Refill anti-speedhack simulation budget (up to 0.28s burst cushion for jitter)
       const refill = Math.min(0.2, Math.max(0, (now - player.lastBudgetRefill) / 1000));
       player.simBudget = Math.min(0.28, player.simBudget + refill);
       player.lastBudgetRefill = now;
@@ -506,7 +888,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       const pitch = clamp(msg.pitch, -1.25, 1.25);
 
       if (player.hidingInWardrobeId) {
-        const wardrobe = WARDROBES.find((w) => w.id === player.hidingInWardrobeId);
+        const wardrobe = map.wardrobes.find((w) => w.id === player.hidingInWardrobeId);
         if (wardrobe) {
           let deltaYaw = yaw - wardrobe.facingYaw;
           while (deltaYaw > Math.PI) deltaYaw -= Math.PI * 2;
@@ -541,10 +923,10 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
             },
             dt,
             room.doors,
+            map,
           );
           room.dirtyTick = true;
 
-          // Emit sound wave ONLY when sprinting (slow walking is strictly silent!)
           const mode = getModeDefinition(room.activeMode);
           if (mode.soundWavesEnabled && player.grounded && player.sprinting) {
             if (now - player.lastSprintWaveAt >= mode.sounds.sprint.cooldownMs) {
@@ -565,17 +947,17 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
 
     case 'door:toggle': {
       if (player.hidingInWardrobeId) return;
-      const door = DOORS.find((d) => d.id === msg.doorId);
+      const door = map.doors.find((d) => d.id === msg.doorId);
       if (!door) return;
       const dist = Math.hypot(player.x - door.x, player.z - door.z);
-      if (dist > DOOR_INTERACT_DIST + 0.5) return;
+      if (dist > DOOR_INTERACT_DIST + 0.7) return;
 
       const nextOpen = !room.doors[door.id];
       room.doors[door.id] = nextOpen;
       if (!nextOpen) {
         for (const p of room.players.values()) {
           if (p.hidingInWardrobeId) continue;
-          const resolved = resolveCircleCollisions(p.x, p.z, PLAYER_RADIUS, room.doors);
+          const resolved = resolveCircleCollisionsForMap(map, p.x, p.z, PLAYER_RADIUS, room.doors);
           p.x = resolved.x;
           p.z = resolved.z;
         }
@@ -587,16 +969,20 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'wardrobe:toggle': {
-      const wardrobe = WARDROBES.find((w) => w.id === msg.wardrobeId);
+      const wardrobe = map.wardrobes.find((w) => w.id === msg.wardrobeId);
       if (!wardrobe) return;
 
       if (player.hidingInWardrobeId === wardrobe.id) {
         player.hidingInWardrobeId = null;
+        if (player.hideStartedAt) {
+          player.stats.hideSeconds += Math.round((Date.now() - player.hideStartedAt) / 1000);
+          player.hideStartedAt = null;
+        }
         if (room.wardrobesOccupied[wardrobe.id] === player.id) {
           delete room.wardrobesOccupied[wardrobe.id];
         }
         const exitPos = getWardrobeFrontPosition(wardrobe);
-        const resolved = resolveCircleCollisions(exitPos.x, exitPos.z, PLAYER_RADIUS, room.doors);
+        const resolved = resolveCircleCollisionsForMap(map, exitPos.x, exitPos.z, PLAYER_RADIUS, room.doors);
         player.x = resolved.x;
         player.y = 0;
         player.z = resolved.z;
@@ -618,9 +1004,10 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       }
 
       const dist = Math.hypot(player.x - wardrobe.x, player.z - wardrobe.z);
-      if (dist > WARDROBE_INTERACT_DIST + 0.6) return;
+      if (dist > WARDROBE_INTERACT_DIST + 0.7) return;
 
       player.hidingInWardrobeId = wardrobe.id;
+      player.hideStartedAt = Date.now();
       room.wardrobesOccupied[wardrobe.id] = player.id;
       const inside = getWardrobeInsidePosition(wardrobe);
       player.x = inside.x;
@@ -638,39 +1025,367 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       broadcast(room, { type: 'wardrobe:updated', wardrobeId: wardrobe.id, playerId: player.id });
       break;
     }
+
+    case 'prop:break': {
+      if (room.phase !== 'exploring' || room.brokenProps.has(msg.propId)) return;
+      const prop = map.props.find((pr) => pr.id === msg.propId);
+      if (!prop) return;
+      if (Math.hypot(player.x - prop.x, player.z - prop.z) > 3.6) return;
+      room.brokenProps.add(prop.id);
+      player.stats.propsBroken += 1;
+      broadcast(room, {
+        type: 'prop:broken',
+        propId: prop.id,
+        x: prop.x,
+        y: prop.y,
+        z: prop.z,
+        material: prop.material,
+      });
+      emitSoundWave(room, 'door', prop.x, prop.y, prop.z, 0.95, player.id, room.activeMode === 'blind_monster' || room.activeMode === 'friday_night');
+      break;
+    }
+
+    case 'banana:throw': {
+      if (room.phase !== 'exploring' || player.hidingInWardrobeId) return;
+      if (room.bananas.length >= 16) room.bananas.shift();
+      const fx = -Math.sin(player.yaw);
+      const fz = -Math.cos(player.yaw);
+      const placed = resolveCircleCollisionsForMap(map, player.x + fx * 1.4, player.z + fz * 1.4, 0.25, room.doors);
+      const banana: BananaState = {
+        id: crypto.randomUUID(),
+        x: Number(placed.x.toFixed(2)),
+        z: Number(placed.z.toFixed(2)),
+        ownerId: player.id,
+        placedAt: Date.now(),
+      };
+      room.bananas.push(banana);
+      player.stats.bananasThrown += 1;
+      broadcast(room, { type: 'banana:added', banana });
+      break;
+    }
+
+    case 'banana:slip': {
+      const idx = room.bananas.findIndex((b) => b.id === msg.bananaId);
+      if (idx === -1) return;
+      const banana = room.bananas[idx];
+      room.bananas.splice(idx, 1);
+      player.stats.slips += 1;
+      captureReplayClip(room, `${player.name} اتزحلق على قشر موز! 🍌`);
+      broadcast(room, {
+        type: 'banana:removed',
+        bananaId: banana.id,
+        slippedById: player.id,
+        x: banana.x,
+        z: banana.z,
+      });
+      break;
+    }
+
+    case 'emote:send': {
+      if (!VALID_EMOTES.has(msg.emote)) return;
+      const until = Date.now() + 2600;
+      player.emote = msg.emote;
+      player.emoteUntil = until;
+      player.stats.emotesSent += 1;
+      broadcast(room, { type: 'emote:shown', playerId: player.id, emote: msg.emote, until });
+      break;
+    }
+
+    case 'mirror:scare': {
+      player.stats.mirrorScares += 1;
+      captureReplayClip(room, `${player.name} اتخض من المراية! 🪞`);
+      break;
+    }
+
+    case 'key:pickup': {
+      if (room.phase !== 'exploring') return;
+      const key = room.keys.find((k) => k.id === msg.keyId && !k.collected);
+      if (!key) return;
+      if (Math.hypot(player.x - key.x, player.z - key.z) > 3.2) return;
+      key.collected = true;
+      room.keysCollected += 1;
+      player.stats.keysFound += 1;
+      const exitUnlocked = checkExitUnlock(room);
+      broadcast(room, {
+        type: 'key:updated',
+        keys: room.keys,
+        collected: room.keysCollected,
+        required: room.keysRequired,
+        exitUnlocked,
+      });
+      break;
+    }
+
+    case 'generator:toggle': {
+      if (room.phase !== 'exploring') return;
+      const gen = room.generators.find((g) => g.id === msg.generatorId);
+      if (!gen || gen.on) return;
+      if (Math.hypot(player.x - gen.x, player.z - gen.z) > 3.2) return;
+      gen.on = true;
+      room.generatorsOn += 1;
+      player.stats.generatorsOn += 1;
+      const exitUnlocked = checkExitUnlock(room);
+      broadcast(room, {
+        type: 'generator:updated',
+        generators: room.generators,
+        onCount: room.generatorsOn,
+        required: room.generatorsRequired,
+        exitUnlocked,
+      });
+      emitSoundWave(room, 'door', gen.x, 1.0, gen.z, 1.0, player.id);
+      break;
+    }
+
+    case 'puzzle:part': {
+      if (room.phase !== 'exploring') return;
+      const pz = room.puzzles.find((p) => p.def.id === msg.puzzleId);
+      if (!pz || pz.solved) return;
+      const part = pz.def.secondaryPoints?.find((pt) => pt.id === msg.partId);
+      if (!part) return;
+      if (Math.hypot(player.x - part.x, player.z - part.z) > 3.5) return;
+
+      const now = Date.now();
+      let solvedNow = false;
+      if (pz.def.kind === 'dual_button') {
+        pz.partPressTimes[part.id] = now;
+        const allPressed = (pz.def.secondaryPoints ?? []).every(
+          (pt) => now - (pz.partPressTimes[pt.id] ?? 0) < DUAL_BUTTON_HOLD_MS,
+        );
+        if (allPressed) {
+          pz.solved = true;
+          solvedNow = true;
+        }
+      } else {
+        pz.collectedParts.add(part.id);
+        if (pz.collectedParts.size >= (pz.def.secondaryPoints?.length ?? 1)) {
+          pz.solved = true;
+          solvedNow = true;
+        }
+      }
+
+      if (solvedNow) {
+        player.stats.puzzlesSolved += 1;
+        if (pz.def.grantsKey) {
+          room.keysCollected += 1;
+          checkExitUnlock(room);
+        }
+      }
+
+      broadcast(room, {
+        type: 'puzzle:updated',
+        puzzle: toPuzzlePublicState(pz, now),
+        solvedNow,
+        keysCollected: room.keysCollected,
+        exitUnlocked: room.exitUnlocked,
+      });
+      break;
+    }
+
+    case 'puzzle:submit': {
+      if (room.phase !== 'exploring') return;
+      const pz = room.puzzles.find((p) => p.def.id === msg.puzzleId);
+      if (!pz || pz.solved) return;
+      const now = Date.now();
+      const ok = validatePuzzleSubmission(pz, String(msg.answer || ''));
+      if (ok) {
+        pz.solved = true;
+        player.stats.puzzlesSolved += 1;
+        if (pz.def.grantsKey) {
+          room.keysCollected += 1;
+          checkExitUnlock(room);
+        }
+        broadcast(room, {
+          type: 'puzzle:updated',
+          puzzle: toPuzzlePublicState(pz, now),
+          solvedNow: true,
+          keysCollected: room.keysCollected,
+          exitUnlocked: room.exitUnlocked,
+        });
+      } else {
+        emitSoundWave(room, 'door', pz.def.x, pz.def.y, pz.def.z, 1.0, player.id, true);
+        sendJson(ws, {
+          type: 'puzzle:updated',
+          puzzle: toPuzzlePublicState(pz, now),
+          wrongNow: true,
+        });
+      }
+      break;
+    }
+
+    case 'tool:use': {
+      if (room.phase !== 'exploring' || !room.toolsEnabled) return;
+      if (player.toolCharges <= 0) {
+        sendJson(ws, { type: 'room:notice', text: 'أداتك خلصت! دوّر على شحن متوزع في المكان.' });
+        return;
+      }
+      player.toolCharges -= 1;
+      broadcast(room, {
+        type: 'tool:used',
+        playerId: player.id,
+        tool: player.tool,
+        x: player.x,
+        y: 1.0,
+        z: player.z,
+        chargesLeft: player.toolCharges,
+      });
+      if (player.tool === 'alarm') {
+        emitSoundWave(room, 'door', player.x, 1.0, player.z, 1.0, player.id, true);
+      }
+      room.dirtyTick = true;
+      break;
+    }
+
+    case 'tool:pickup': {
+      if (room.phase !== 'exploring' || !room.toolsEnabled) return;
+      const pickup = room.toolPickups.find((t) => t.id === msg.pickupId && t.available);
+      if (!pickup) return;
+      if (Math.hypot(player.x - pickup.x, player.z - pickup.z) > 3.0) return;
+      const maxC = TOOL_MAX_CHARGES[player.tool];
+      if (player.toolCharges >= maxC) {
+        sendJson(ws, { type: 'room:notice', text: 'أداتك مشحونة على الآخر!' });
+        return;
+      }
+      pickup.available = false;
+      player.toolCharges = Math.min(maxC, player.toolCharges + 1);
+      broadcast(room, { type: 'tool:pickupsUpdated', pickups: room.toolPickups });
+      sendJson(ws, { type: 'player:updated', player: toPlayerSnapshot(player) });
+      room.dirtyTick = true;
+      break;
+    }
+
+    case 'hideSeek:tag': {
+      if (room.phase !== 'exploring' || room.activeMode !== 'hide_seek') return;
+      if (player.id !== room.seekerId) return;
+      const target = room.players.get(msg.targetId);
+      if (!target || target.id === player.id || target.found) return;
+      if (Math.hypot(player.x - target.x, player.z - target.z) > 3.2) return;
+      target.found = true;
+      target.hidingInWardrobeId = null;
+      broadcast(room, { type: 'player:updated', player: toPlayerSnapshot(target) });
+      broadcast(room, { type: 'room:notice', text: `${player.name} لقى ${target.name}!` });
+      const remaining = Array.from(room.players.values()).filter((p) => !p.isSeeker && !p.found);
+      if (remaining.length === 0) {
+        endRound(room, `${player.name} لقى كل اللاعبين في الاستغماية!`, true);
+      }
+      break;
+    }
+
+    case 'exit:escape': {
+      if (room.phase !== 'exploring') return;
+      if (!room.exitUnlocked) {
+        sendJson(ws, {
+          type: 'room:notice',
+          text:
+            room.activeMode === 'generators'
+              ? `شغّل المولدات الأول (${room.generatorsOn}/${room.generatorsRequired})`
+              : `اجمع المفاتيح أو حل الألغاز الأول (${room.keysCollected}/${room.keysRequired})`,
+        });
+        return;
+      }
+      if (Math.hypot(player.x - map.exitDoor.x, player.z - map.exitDoor.z) > 4.2) return;
+      endRound(room, `مبروك! ${player.name} فتح باب الخروج وهربتوا سوا!`, true);
+      break;
+    }
   }
 }
 
-// Fixed-timestep broadcast + idle decay simulation loop (30 Hz)
+// Fixed-timestep broadcast + idle decay + Friday Night events + replay sampler (30 Hz)
 setInterval(() => {
   const now = Date.now();
   for (const room of rooms.values()) {
-    // Trigger synchronized mid-round song once for everyone in the room
-    if (
-      room.phase === 'exploring' &&
-      room.songTriggerAt !== null &&
-      now >= room.songTriggerAt
-    ) {
+    // Synchronized mid-round song
+    if (room.phase === 'exploring' && room.songTriggerAt !== null && now >= room.songTriggerAt) {
       room.songTriggerAt = null;
       room.songStartedAt = now;
       broadcast(room, { type: 'round:song', startedAt: now, url: ROUND_SONG_URL });
+    }
+
+    // Friday Night mode: sudden power cuts & relocating uncollected keys
+    if (room.phase === 'exploring' && room.activeMode === 'friday_night') {
+      if (room.nextBlackoutToggleAt !== null && now >= room.nextBlackoutToggleAt) {
+        room.blackout = !room.blackout;
+        room.nextBlackoutToggleAt = now + (room.blackout ? 9_500 : 22_000);
+        broadcast(room, { type: 'room:blackout', blackout: room.blackout });
+        broadcast(room, {
+          type: 'room:notice',
+          text: room.blackout ? '⚡ ليلة الجمعة: النور قطع فجأة!' : '💡 النور رجع تاني!',
+        });
+      }
+      if (room.nextKeyRelocateAt !== null && now >= room.nextKeyRelocateAt) {
+        room.nextKeyRelocateAt = now + 38_000;
+        const map = getRoomMap(room);
+        const pool = [...map.keySpawns].sort(() => Math.random() - 0.5);
+        let poolIdx = 0;
+        let movedAny = false;
+        for (const k of room.keys) {
+          if (!k.collected && pool[poolIdx]) {
+            const np = pool[poolIdx++];
+            k.x = np.x;
+            k.y = np.y;
+            k.z = np.z;
+            k.labelAr = np.labelAr;
+            movedAny = true;
+          }
+        }
+        if (movedAny) {
+          broadcast(room, {
+            type: 'key:updated',
+            keys: room.keys,
+            collected: room.keysCollected,
+            required: room.keysRequired,
+            exitUnlocked: room.exitUnlocked,
+          });
+          broadcast(room, { type: 'room:notice', text: '🔑 المفاتيح غيّرت مكانها في الضلمة!' });
+        }
+      }
+    }
+
+    // Hide & Seek hiding timer transition
+    if (
+      room.phase === 'exploring' &&
+      room.activeMode === 'hide_seek' &&
+      room.hideSeekPhase === 'hiding' &&
+      room.hideSeekEndsAt !== null &&
+      now >= room.hideSeekEndsAt
+    ) {
+      room.hideSeekPhase = 'seeking';
+      room.hideSeekEndsAt = now + 180_000;
+      broadcast(room, { type: 'room:notice', text: 'الوقت خلص! الباحث بدأ يدوّر!' });
+    }
+
+    // Sample lightweight replay frames (4 Hz) during exploration
+    if (room.phase === 'exploring' && now - room.lastReplaySampleAt >= 250) {
+      room.lastReplaySampleAt = now;
+      room.replayRing.push({
+        t: now - room.roundStartedAt,
+        players: Array.from(room.players.values()).map((p) => ({
+          id: p.id,
+          name: p.name,
+          color: p.color,
+          x: Number(p.x.toFixed(2)),
+          z: Number(p.z.toFixed(2)),
+          yaw: Number(p.yaw.toFixed(2)),
+        })),
+      });
+      if (room.replayRing.length > 28) room.replayRing.shift();
     }
 
     if (room.phase !== 'exploring' && !room.dirtyTick) continue;
 
     let anyChanged = room.dirtyTick;
     room.dirtyTick = false;
+    const map = getRoomMap(room);
 
     for (const p of room.players.values()) {
       if (p.hidingInWardrobeId) continue;
 
-      // If client stopped sending input packets temporarily, gracefully decelerate & apply gravity
       if (now - p.lastInputAt > 140 && (p.moving || !p.grounded || Math.abs(p.vx) > 0.02 || Math.abs(p.vz) > 0.02)) {
         stepPlayerPhysics(
           p,
           { moveX: 0, moveZ: 0, yaw: p.yaw, sprint: false, jumpPressed: false },
           TICK_DT,
           room.doors,
+          map,
         );
         anyChanged = true;
       }

@@ -9,17 +9,24 @@ import {
   FlashlightOff,
   HeadphoneOff,
   Headphones,
+  KeyRound,
   LogOut,
+  Map as MapIcon,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
   Music,
+  Shield,
   Smartphone,
+  Smile,
   VolumeX,
+  X,
+  Zap,
 } from 'lucide-react';
 import { MobileControls } from './components/MobileControls';
 import { ModyZoneLogo } from './components/ModyZoneLogo';
+import { EndRoundModal } from './components/ReplayModal';
 import {
   HorrorViewport,
   type HudTelemetry,
@@ -29,16 +36,32 @@ import {
 import { GameSocket, type ConnectionState } from './game/network';
 import { soundEngine } from './game/soundEngine';
 import { VoiceChatManager, type VoicePeerState } from './game/voiceChat';
-import { DOORS, WARDROBES } from './shared/houseMap';
+import {
+  MAP_LIST,
+  getMapDefinition,
+  type MapId,
+  type NoteDef,
+} from './shared/maps';
 import {
   MODE_SELECTION_OPTIONS,
   getModeDefinition,
   type GameModeId,
   type GameModeSelection,
 } from './shared/modes';
-import { MAX_PLAYERS, type PlayerSnapshot, type RoomSnapshot, type ServerMessage } from './shared/protocol';
+import {
+  DEFENSE_TOOLS,
+  EMOTE_LIST,
+  MAX_PLAYERS,
+  type DefenseToolId,
+  type EmoteId,
+  type EndRoundSummary,
+  type PlayerSnapshot,
+  type RoomSnapshot,
+  type ServerMessage,
+} from './shared/protocol';
+import type { PuzzlePublicState } from './shared/puzzles';
 
-type ScreenMode = 'home' | 'lobby' | 'exploring';
+type ScreenMode = 'home' | 'lobby' | 'exploring' | 'ended';
 
 const DEFAULT_HUD: HudTelemetry = {
   roomName: 'البهو الرئيسي',
@@ -75,12 +98,41 @@ export default function App() {
 
   const [modeSelection, setModeSelection] = useState<GameModeSelection>('classic');
   const [activeMode, setActiveMode] = useState<GameModeId>('classic');
+  const [mapId, setMapId] = useState<MapId>('house');
+  const [toolsEnabled, setToolsEnabled] = useState(true);
+  const [selectedTool, setSelectedTool] = useState<DefenseToolId>(() => {
+    try {
+      const saved = localStorage.getItem('mody_zone_tool');
+      if (saved === 'alarm' || saved === 'pan' || saved === 'water_gun') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'alarm';
+  });
   const [blindVisionPreview, setBlindVisionPreview] = useState(false);
   const [micOn, setMicOn] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [deafened, setDeafened] = useState(false);
   const [peerVoiceStates, setPeerVoiceStates] = useState<Record<string, VoicePeerState>>({});
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const [blackout, setBlackout] = useState(false);
+  const [keysCollected, setKeysCollected] = useState(0);
+  const [keysRequired, setKeysRequired] = useState(0);
+  const [generatorsOn, setGeneratorsOn] = useState(0);
+  const [generatorsRequired, setGeneratorsRequired] = useState(0);
+  const [exitUnlocked, setExitUnlocked] = useState(false);
+  const [puzzles, setPuzzles] = useState<PuzzlePublicState[]>([]);
+  const [seekerId, setSeekerId] = useState<string | null>(null);
+  const [hideSeekPhase, setHideSeekPhase] = useState<'hiding' | 'seeking' | null>(null);
+  const [endSummary, setEndSummary] = useState<EndRoundSummary | null>(null);
+
+  const [openNote, setOpenNote] = useState<NoteDef | null>(null);
+  const [openPuzzleId, setOpenPuzzleId] = useState<string | null>(null);
+  const [puzzleInput, setPuzzleInput] = useState('');
+  const [puzzleSeqInput, setPuzzleSeqInput] = useState<string[]>([]);
+  const [mirrorFlash, setMirrorFlash] = useState(false);
+  const [emoteTrayOpen, setEmoteTrayOpen] = useState(false);
 
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [showMobileControls, setShowMobileControls] = useState(false);
@@ -91,6 +143,7 @@ export default function App() {
   const [songPlaying, setSongPlaying] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
+  const mirrorTimerRef = useRef<number | null>(null);
   const rejoiningRef = useRef(false);
   const songAudioRef = useRef<HTMLAudioElement | null>(null);
   const songMutedRef = useRef(false);
@@ -100,17 +153,30 @@ export default function App() {
   const voiceRef = useRef<VoiceChatManager | null>(null);
   const syncRef = useRef<WorldSyncState>({
     phase: 'home',
+    mapId: 'house',
     activeMode: 'classic',
+    toolsEnabled: true,
+    blackout: false,
     blindVisionPreview: false,
     selfId: null,
     players: [],
     doors: {},
     wardrobesOccupied: {},
+    brokenProps: [],
+    bananas: [],
+    keys: [],
+    generators: [],
+    toolPickups: [],
+    puzzles: [],
+    exitUnlocked: false,
+    seekerId: null,
     latestServerSelf: null,
     latestServerSelfVersion: 0,
     snapshotBuffer: [],
     serverTimeOffset: 0,
     pendingSoundWaves: [],
+    pendingShardBursts: [],
+    pendingSlipSpin: false,
   });
 
   const inputBridgeRef = useRef<InputBridge>({
@@ -121,6 +187,9 @@ export default function App() {
     addLookDelta: noop,
     toggleFlashlight: noop,
     triggerInteract: noop,
+    triggerToolUse: noop,
+    triggerBanana: noop,
+    triggerEmote: noop,
     requestLock: noop,
   });
 
@@ -214,7 +283,20 @@ export default function App() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (mirrorTimerRef.current !== null) {
+        window.clearTimeout(mirrorTimerRef.current);
+      }
     };
+  }, []);
+
+  const showToast = useCallback((text: string, ms = 2400) => {
+    setToastMsg(text);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+    }, ms);
   }, []);
 
   useEffect(() => {
@@ -233,24 +315,58 @@ export default function App() {
       syncRef.current.selfId = nextSelfId;
     }
     syncRef.current.phase = snapshot.phase;
+    syncRef.current.mapId = snapshot.mapId;
     syncRef.current.activeMode = snapshot.activeMode;
+    syncRef.current.toolsEnabled = snapshot.toolsEnabled;
+    syncRef.current.blackout = snapshot.blackout;
     syncRef.current.players = snapshot.players;
     syncRef.current.doors = { ...snapshot.doors };
     syncRef.current.wardrobesOccupied = { ...snapshot.wardrobesOccupied };
+    syncRef.current.brokenProps = [...snapshot.brokenProps];
+    syncRef.current.bananas = [...snapshot.bananas];
+    syncRef.current.keys = [...snapshot.keys];
+    syncRef.current.generators = [...snapshot.generators];
+    syncRef.current.toolPickups = [...snapshot.toolPickups];
+    syncRef.current.puzzles = [...snapshot.puzzles];
+    syncRef.current.exitUnlocked = snapshot.exitUnlocked;
+    syncRef.current.seekerId = snapshot.seekerId;
     syncRef.current.snapshotBuffer = [];
     syncRef.current.pendingSoundWaves = [];
+    syncRef.current.pendingShardBursts = [];
+    syncRef.current.pendingSlipSpin = false;
     const activeId = nextSelfId ?? syncRef.current.selfId;
     if (activeId) {
       const me = snapshot.players.find((p) => p.id === activeId) ?? null;
       syncRef.current.latestServerSelf = me;
       syncRef.current.latestServerSelfVersion += 1;
+      if (me) {
+        setSelectedTool(me.tool);
+      }
     }
+
+    setMapId(snapshot.mapId);
+    setToolsEnabled(snapshot.toolsEnabled);
+    setBlackout(snapshot.blackout);
+    setKeysCollected(snapshot.keysCollected);
+    setKeysRequired(snapshot.keysRequired);
+    setGeneratorsOn(snapshot.generatorsOn);
+    setGeneratorsRequired(snapshot.generatorsRequired);
+    setExitUnlocked(snapshot.exitUnlocked);
+    setPuzzles(snapshot.puzzles);
+    setSeekerId(snapshot.seekerId);
+    setHideSeekPhase(snapshot.hideSeekPhase);
+    setEndSummary(snapshot.endSummary);
 
     setModeSelection(snapshot.modeSelection);
     setActiveMode(snapshot.activeMode);
     if (!getModeDefinition(snapshot.activeMode).blindVisionEnabled) {
       setBlindVisionPreview(false);
       syncRef.current.blindVisionPreview = false;
+    }
+    if (snapshot.phase !== 'exploring') {
+      setOpenNote(null);
+      setOpenPuzzleId(null);
+      setEmoteTrayOpen(false);
     }
     setRoomCode(snapshot.code);
     setHostId(snapshot.hostId);
@@ -308,6 +424,42 @@ export default function App() {
           setModeSelection(msg.modeSelection);
           setActiveMode(msg.activeMode);
           syncRef.current.activeMode = msg.activeMode;
+          break;
+
+        case 'room:mapUpdated':
+          setMapId(msg.mapId);
+          syncRef.current.mapId = msg.mapId;
+          break;
+
+        case 'room:toolsEnabledUpdated':
+          setToolsEnabled(msg.enabled);
+          syncRef.current.toolsEnabled = msg.enabled;
+          break;
+
+        case 'room:blackout':
+          setBlackout(msg.blackout);
+          syncRef.current.blackout = msg.blackout;
+          if (msg.blackout) {
+            soundEngine.playBlackout();
+            showToast('النور قطع!', 2800);
+          } else {
+            showToast('النور رجع!', 2000);
+          }
+          break;
+
+        case 'room:notice':
+          showToast(msg.text, 2800);
+          break;
+
+        case 'room:ended':
+          setEndSummary(msg.summary);
+          syncRef.current.phase = 'ended';
+          setOpenNote(null);
+          setOpenPuzzleId(null);
+          if (document.pointerLockElement) {
+            document.exitPointerLock?.();
+          }
+          setScreen('ended');
           break;
 
         case 'sound:wave': {
@@ -411,7 +563,7 @@ export default function App() {
 
         case 'door:updated': {
           syncRef.current.doors[msg.doorId] = msg.open;
-          const door = DOORS.find((d) => d.id === msg.doorId);
+          const door = getMapDefinition(syncRef.current.mapId).doors.find((d) => d.id === msg.doorId);
           if (door) {
             soundEngine.playDoor(door.x, 1.2, door.z, msg.open);
           }
@@ -424,12 +576,130 @@ export default function App() {
           } else {
             delete syncRef.current.wardrobesOccupied[msg.wardrobeId];
           }
-          const wardrobe = WARDROBES.find((w) => w.id === msg.wardrobeId);
+          const wardrobe = getMapDefinition(syncRef.current.mapId).wardrobes.find(
+            (w) => w.id === msg.wardrobeId,
+          );
           if (wardrobe) {
             soundEngine.playWardrobe(wardrobe.x, 1.1, wardrobe.z, Boolean(msg.playerId));
           }
           break;
         }
+
+        case 'prop:broken': {
+          if (!syncRef.current.brokenProps.includes(msg.propId)) {
+            syncRef.current.brokenProps = [...syncRef.current.brokenProps, msg.propId];
+          }
+          syncRef.current.pendingShardBursts.push({
+            x: msg.x,
+            y: msg.y,
+            z: msg.z,
+            material: msg.material,
+          });
+          soundEngine.playDrop(msg.x, msg.y, msg.z, msg.material);
+          soundEngine.playShatter(msg.x, msg.y, msg.z, msg.material);
+          break;
+        }
+
+        case 'banana:added': {
+          if (!syncRef.current.bananas.some((b) => b.id === msg.banana.id)) {
+            syncRef.current.bananas = [...syncRef.current.bananas, msg.banana];
+          }
+          break;
+        }
+
+        case 'banana:removed': {
+          syncRef.current.bananas = syncRef.current.bananas.filter((b) => b.id !== msg.bananaId);
+          if (msg.slippedById) {
+            if (msg.slippedById === syncRef.current.selfId) {
+              syncRef.current.pendingSlipSpin = true;
+              showToast('تزحلقت على قشرة موز! 😂', 2000);
+            } else if (typeof msg.x === 'number' && typeof msg.z === 'number') {
+              soundEngine.playBananaSlip(msg.x, 0.2, msg.z, false);
+            }
+          }
+          break;
+        }
+
+        case 'emote:shown': {
+          syncRef.current.players = syncRef.current.players.map((p) =>
+            p.id === msg.playerId ? { ...p, emote: msg.emote, emoteUntil: msg.until } : p,
+          );
+          setPlayers(syncRef.current.players);
+          soundEngine.playEmotePop();
+          break;
+        }
+
+        case 'key:updated': {
+          syncRef.current.keys = msg.keys;
+          syncRef.current.exitUnlocked = msg.exitUnlocked;
+          setKeysCollected(msg.collected);
+          setKeysRequired(msg.required);
+          setExitUnlocked(msg.exitUnlocked);
+          soundEngine.playKeyPickup();
+          if (msg.exitUnlocked) {
+            showToast('المفاتيح اكتملت! باب الخروج فتح!', 3200);
+          }
+          break;
+        }
+
+        case 'generator:updated': {
+          syncRef.current.generators = msg.generators;
+          syncRef.current.exitUnlocked = msg.exitUnlocked;
+          setGeneratorsOn(msg.onCount);
+          setGeneratorsRequired(msg.required);
+          setExitUnlocked(msg.exitUnlocked);
+          const lit = msg.generators.find((g) => g.on);
+          soundEngine.playGeneratorStart(lit?.x ?? 0, 1.0, lit?.z ?? 0);
+          if (msg.exitUnlocked) {
+            showToast('كل المولدات شغالة! باب الخروج فتح!', 3200);
+          }
+          break;
+        }
+
+        case 'puzzle:updated': {
+          const next = syncRef.current.puzzles.map((pz) =>
+            pz.id === msg.puzzle.id ? msg.puzzle : pz,
+          );
+          syncRef.current.puzzles = next;
+          setPuzzles(next);
+          if (typeof msg.keysCollected === 'number') {
+            setKeysCollected(msg.keysCollected);
+          }
+          if (typeof msg.exitUnlocked === 'boolean') {
+            syncRef.current.exitUnlocked = msg.exitUnlocked;
+            setExitUnlocked(msg.exitUnlocked);
+          }
+          if (msg.solvedNow) {
+            soundEngine.playPuzzleSolve();
+            showToast(`تم حل اللغز: ${msg.puzzle.titleAr}`, 2600);
+            setOpenPuzzleId((cur) => (cur === msg.puzzle.id ? null : cur));
+            setPuzzleInput('');
+            setPuzzleSeqInput([]);
+          } else if (msg.wrongNow) {
+            soundEngine.playPuzzleWrong();
+            showToast('إجابة غلط، جرّب تاني!', 1800);
+          }
+          break;
+        }
+
+        case 'tool:used': {
+          if (msg.tool === 'alarm') {
+            soundEngine.playAlarmRing(msg.x, msg.y, msg.z);
+          } else if (msg.tool === 'pan') {
+            soundEngine.playPanClang(msg.x, msg.y, msg.z);
+          } else {
+            soundEngine.playWaterSpray(msg.x, msg.y, msg.z);
+          }
+          syncRef.current.players = syncRef.current.players.map((p) =>
+            p.id === msg.playerId ? { ...p, toolCharges: msg.chargesLeft } : p,
+          );
+          setPlayers(syncRef.current.players);
+          break;
+        }
+
+        case 'tool:pickupsUpdated':
+          syncRef.current.toolPickups = msg.pickups;
+          break;
 
         case 'player:joined': {
           const exists = syncRef.current.players.some((p) => p.id === msg.player.id);
@@ -438,6 +708,14 @@ export default function App() {
             setPlayers(syncRef.current.players);
             voiceRef.current?.syncPeers(syncRef.current.players);
           }
+          break;
+        }
+
+        case 'player:updated': {
+          syncRef.current.players = syncRef.current.players.map((p) =>
+            p.id === msg.player.id ? msg.player : p,
+          );
+          setPlayers(syncRef.current.players);
           break;
         }
 
@@ -482,7 +760,7 @@ export default function App() {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [applyRoomSnapshot]);
+  }, [applyRoomSnapshot, showToast]);
 
   const persistName = (raw: string): string => {
     const name = raw.trim() || 'لاعب';
@@ -494,12 +772,33 @@ export default function App() {
     return name;
   };
 
+  const handleSelectTool = (tool: DefenseToolId) => {
+    setSelectedTool(tool);
+    try {
+      localStorage.setItem('mody_zone_tool', tool);
+    } catch {
+      // ignore storage errors
+    }
+    if (screen === 'lobby') {
+      socketRef.current?.send({ type: 'player:setTool', tool });
+    }
+  };
+
+  const handleSelectMap = (nextMap: MapId) => {
+    setErrorMsg(null);
+    socketRef.current?.send({ type: 'room:setMap', mapId: nextMap });
+  };
+
+  const handleToggleToolsEnabled = () => {
+    socketRef.current?.send({ type: 'room:setToolsEnabled', enabled: !toolsEnabled });
+  };
+
   const handleCreateRoom = () => {
     void soundEngine.unlock();
     setErrorMsg(null);
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
-    void socketRef.current?.createRoom(name);
+    void socketRef.current?.createRoom(name, selectedTool);
   };
 
   const handleJoinRoom = (e?: React.FormEvent) => {
@@ -513,7 +812,7 @@ export default function App() {
     }
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
-    void socketRef.current?.joinRoom(code, name);
+    void socketRef.current?.joinRoom(code, name, selectedTool);
   };
 
   const handleStartExplore = () => {
@@ -523,6 +822,11 @@ export default function App() {
     if (!isTouchDevice) {
       inputBridgeRef.current.requestLock();
     }
+  };
+
+  const handleRestartRound = () => {
+    void soundEngine.unlock();
+    socketRef.current?.send({ type: 'room:restart' });
   };
 
   const handleToggleFullscreen = async () => {
@@ -641,18 +945,47 @@ export default function App() {
     socketRef.current?.leaveRoom();
     syncRef.current = {
       phase: 'home',
+      mapId: 'house',
       activeMode: 'classic',
+      toolsEnabled: true,
+      blackout: false,
       blindVisionPreview: false,
       selfId: null,
       players: [],
       doors: {},
       wardrobesOccupied: {},
+      brokenProps: [],
+      bananas: [],
+      keys: [],
+      generators: [],
+      toolPickups: [],
+      puzzles: [],
+      exitUnlocked: false,
+      seekerId: null,
       latestServerSelf: null,
       latestServerSelfVersion: 0,
       snapshotBuffer: [],
       serverTimeOffset: 0,
       pendingSoundWaves: [],
+      pendingShardBursts: [],
+      pendingSlipSpin: false,
     };
+    setMapId('house');
+    setToolsEnabled(true);
+    setBlackout(false);
+    setKeysCollected(0);
+    setKeysRequired(0);
+    setGeneratorsOn(0);
+    setGeneratorsRequired(0);
+    setExitUnlocked(false);
+    setPuzzles([]);
+    setSeekerId(null);
+    setHideSeekPhase(null);
+    setEndSummary(null);
+    setOpenNote(null);
+    setOpenPuzzleId(null);
+    setMirrorFlash(false);
+    setEmoteTrayOpen(false);
     setModeSelection('classic');
     setActiveMode('classic');
     setSelfId(null);
@@ -703,7 +1036,82 @@ export default function App() {
     socketRef.current?.send({ type: 'wardrobe:toggle', wardrobeId });
   }, []);
 
+  const handleInteractProp = useCallback((propId: string) => {
+    socketRef.current?.send({ type: 'prop:break', propId });
+  }, []);
+
+  const handleReadNote = useCallback((noteId: string) => {
+    const note = getMapDefinition(syncRef.current.mapId).notes.find((n) => n.id === noteId);
+    if (note) {
+      if (document.pointerLockElement) document.exitPointerLock?.();
+      setOpenNote(note);
+    }
+  }, []);
+
+  const handlePickupKey = useCallback((keyId: string) => {
+    socketRef.current?.send({ type: 'key:pickup', keyId });
+  }, []);
+
+  const handleToggleGenerator = useCallback((generatorId: string) => {
+    socketRef.current?.send({ type: 'generator:toggle', generatorId });
+  }, []);
+
+  const handlePickupTool = useCallback((pickupId: string) => {
+    socketRef.current?.send({ type: 'tool:pickup', pickupId });
+  }, []);
+
+  const handleOpenPuzzle = useCallback((puzzleId: string) => {
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    setOpenPuzzleId(puzzleId);
+    setPuzzleInput('');
+    setPuzzleSeqInput([]);
+  }, []);
+
+  const handleTriggerPuzzlePart = useCallback((puzzleId: string, partId: string) => {
+    socketRef.current?.send({ type: 'puzzle:part', puzzleId, partId });
+  }, []);
+
+  const handleEscapeExit = useCallback(() => {
+    socketRef.current?.send({ type: 'exit:escape' });
+  }, []);
+
+  const handleTagPlayer = useCallback((targetId: string) => {
+    socketRef.current?.send({ type: 'hideSeek:tag', targetId });
+  }, []);
+
+  const handleBananaSlip = useCallback((bananaId: string) => {
+    socketRef.current?.send({ type: 'banana:slip', bananaId });
+  }, []);
+
+  const handleThrowBanana = useCallback(() => {
+    socketRef.current?.send({ type: 'banana:throw' });
+  }, []);
+
+  const handleUseTool = useCallback(() => {
+    socketRef.current?.send({ type: 'tool:use' });
+  }, []);
+
+  const handleSendEmote = useCallback((emote: EmoteId) => {
+    socketRef.current?.send({ type: 'emote:send', emote });
+  }, []);
+
+  const handleMirrorScare = useCallback(() => {
+    socketRef.current?.send({ type: 'mirror:scare' });
+    setMirrorFlash(true);
+    if (mirrorTimerRef.current !== null) window.clearTimeout(mirrorTimerRef.current);
+    mirrorTimerRef.current = window.setTimeout(() => {
+      setMirrorFlash(false);
+    }, 950);
+  }, []);
+
+  const handleReverbZoneChange = useCallback((zone: 'room' | 'corridor' | 'outdoor') => {
+    voiceRef.current?.setReverbZone(zone);
+  }, []);
+
   const isHost = Boolean(selfId && selfId === hostId);
+  const selfPlayer = selfId ? players.find((p) => p.id === selfId) : undefined;
+  const selfToolMeta = DEFENSE_TOOLS.find((t) => t.id === (selfPlayer?.tool ?? selectedTool)) ?? DEFENSE_TOOLS[0];
+  const activePuzzle = openPuzzleId ? puzzles.find((p) => p.id === openPuzzleId) ?? null : null;
 
   return (
     <div
@@ -757,6 +1165,21 @@ export default function App() {
         onToggleFlashlight={handleToggleFlashlight}
         onInteractDoor={handleInteractDoor}
         onInteractWardrobe={handleInteractWardrobe}
+        onInteractProp={handleInteractProp}
+        onReadNote={handleReadNote}
+        onPickupKey={handlePickupKey}
+        onToggleGenerator={handleToggleGenerator}
+        onPickupTool={handlePickupTool}
+        onOpenPuzzle={handleOpenPuzzle}
+        onTriggerPuzzlePart={handleTriggerPuzzlePart}
+        onEscapeExit={handleEscapeExit}
+        onTagPlayer={handleTagPlayer}
+        onBananaSlip={handleBananaSlip}
+        onThrowBanana={handleThrowBanana}
+        onUseTool={handleUseTool}
+        onSendEmote={handleSendEmote}
+        onMirrorScare={handleMirrorScare}
+        onReverbZoneChange={handleReverbZoneChange}
         onHudChange={setHud}
         onContextError={setErrorMsg}
       />
@@ -767,6 +1190,16 @@ export default function App() {
       {/* Slatted wardrobe peek frame when hiding inside a wardrobe */}
       {screen === 'exploring' && hud.hiding && (
         <div className="wardrobe-slats pointer-events-none fixed inset-0 z-10" />
+      )}
+
+      {/* Brief non-bloody mirror scare silhouette flash */}
+      {mirrorFlash && (
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-black/75 transition-opacity">
+          <div className="relative h-72 w-44 rounded-t-full bg-zinc-950 shadow-[0_0_90px_rgba(255,255,255,0.22)]">
+            <div className="absolute top-14 left-10 h-4 w-4 rounded-full bg-stone-100/90 blur-[1px]" />
+            <div className="absolute top-14 right-10 h-4 w-4 rounded-full bg-stone-100/90 blur-[1px]" />
+          </div>
+        </div>
       )}
 
       {/* HOME SCREEN */}
@@ -794,6 +1227,37 @@ export default function App() {
                   placeholder="مثال: أحمد"
                   className="w-full border border-stone-700 bg-[#141418] px-3.5 py-2.5 text-sm text-stone-100 placeholder-stone-500 outline-none transition-colors focus:border-amber-500/80"
                 />
+              </div>
+
+              {/* Tool selector before creating or joining */}
+              <div>
+                <span className="mb-1.5 block text-xs font-medium text-stone-300">
+                  اختر أداتك الدفاعية
+                </span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {DEFENSE_TOOLS.map((tool) => {
+                    const active = selectedTool === tool.id;
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        onClick={() => handleSelectTool(tool.id)}
+                        className={`flex flex-col items-center gap-0.5 border px-2 py-2 text-center text-xs transition-colors ${
+                          active
+                            ? 'border-amber-500/80 bg-amber-950/70 text-amber-50'
+                            : 'border-stone-700/80 bg-[#141418] text-stone-300 hover:border-stone-500'
+                        }`}
+                        title={tool.descAr}
+                      >
+                        <span className="text-base">{tool.emoji}</span>
+                        <span className="font-medium whitespace-nowrap">{tool.nameAr}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-1 text-[11px] text-stone-400">
+                  {DEFENSE_TOOLS.find((t) => t.id === selectedTool)?.descAr}
+                </p>
               </div>
 
               <button
@@ -867,9 +1331,9 @@ export default function App() {
 
       {/* ROOM LOBBY */}
       {screen === 'lobby' && (
-        <div className="fixed inset-0 z-20 flex flex-col items-center justify-center bg-black/50 px-4">
-          <div className="w-full max-w-md border border-stone-700/60 bg-[#0d0d10]/90 p-7 shadow-2xl">
-            <div className="mb-5 flex items-center justify-between gap-4 border-b border-stone-800 pb-4">
+        <div className="fixed inset-0 z-20 flex flex-col items-center justify-center overflow-y-auto bg-black/50 px-4 py-4">
+          <div className="w-full max-w-lg border border-stone-700/60 bg-[#0d0d10]/92 p-6 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between gap-4 border-b border-stone-800 pb-3">
               <div>
                 <h2 className="font-display text-2xl font-bold text-stone-100">
                   غرفة الانتظار
@@ -896,20 +1360,27 @@ export default function App() {
               </button>
             </div>
 
-            <ul className="mb-5 space-y-2.5">
+            <ul className="mb-4 space-y-2">
               {players.map((p) => {
                 const vState = p.id !== selfId ? peerVoiceStates[p.id] : undefined;
+                const pTool = DEFENSE_TOOLS.find((t) => t.id === p.tool) ?? DEFENSE_TOOLS[0];
                 return (
                   <li
                     key={p.id}
-                    className="flex items-center justify-between gap-2 border-b border-stone-800/70 pb-2 text-sm"
+                    className="flex items-center justify-between gap-2 border-b border-stone-800/70 pb-1.5 text-sm"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span
                         className="inline-block h-3 w-3 shrink-0"
                         style={{ backgroundColor: p.color }}
                       />
                       <span className="font-medium text-stone-100">{p.name}</span>
+                      <span
+                        className="border border-stone-700/80 bg-[#15151a] px-1.5 py-0.5 text-[11px] text-stone-300"
+                        title={pTool.descAr}
+                      >
+                        {pTool.emoji} {pTool.nameAr}
+                      </span>
                       {p.id === selfId && (
                         <span className="text-xs text-stone-500">(أنت)</span>
                       )}
@@ -938,13 +1409,78 @@ export default function App() {
               })}
             </ul>
 
-            {/* Game Mode Selector */}
-            <div className="mb-5 border-t border-stone-800/80 pt-4">
-              <div className="mb-2 flex items-center justify-between text-xs text-stone-400">
-                <span>مود اللعب</span>
+            {/* Switch your tool in lobby */}
+            <div className="mb-3 flex items-center justify-between gap-2 border-t border-stone-800/80 pt-3">
+              <span className="text-xs text-stone-400">أداتك</span>
+              <div className="flex gap-1.5">
+                {DEFENSE_TOOLS.map((tool) => (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    onClick={() => handleSelectTool(tool.id)}
+                    className={`border px-2 py-1 text-xs transition-colors ${
+                      selectedTool === tool.id
+                        ? 'border-amber-500 bg-amber-950/70 text-amber-100'
+                        : 'border-stone-700/80 bg-[#141418] text-stone-300 hover:border-stone-500'
+                    }`}
+                  >
+                    {tool.emoji} {tool.nameAr}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Map Selector (host chooses) */}
+            <div className="mb-3 border-t border-stone-800/80 pt-3">
+              <div className="mb-1.5 flex items-center justify-between text-xs text-stone-400">
+                <span className="flex items-center gap-1.5">
+                  <MapIcon className="h-3.5 w-3.5" />
+                  المكان
+                </span>
                 {!isHost && <span>يختاره صاحب الأوضة</span>}
               </div>
-              <div className="grid grid-cols-3 gap-1.5 bg-[#141418] p-1">
+              <div className="grid grid-cols-4 gap-1 bg-[#141418] p-1">
+                {MAP_LIST.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={!isHost}
+                    onClick={() => handleSelectMap(m.id)}
+                    className={`px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      mapId === m.id
+                        ? 'bg-amber-700 text-stone-50'
+                        : 'text-stone-300 hover:bg-stone-800 hover:text-stone-100'
+                    } ${!isHost ? 'cursor-default opacity-90' : ''}`}
+                  >
+                    {m.nameAr}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Game Mode Selector */}
+            <div className="mb-3 border-t border-stone-800/80 pt-3">
+              <div className="mb-1.5 flex items-center justify-between text-xs text-stone-400">
+                <span>مود اللعب</span>
+                {isHost && (
+                  <button
+                    type="button"
+                    onClick={handleToggleToolsEnabled}
+                    className={`flex items-center gap-1 border px-2 py-0.5 text-[11px] transition-colors ${
+                      toolsEnabled
+                        ? 'border-emerald-500/60 bg-emerald-950/60 text-emerald-200'
+                        : 'border-stone-700 bg-stone-900 text-stone-400'
+                    }`}
+                  >
+                    <Shield className="h-3 w-3" />
+                    <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
+                  </button>
+                )}
+                {!isHost && (
+                  <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1 bg-[#141418] p-1 sm:grid-cols-4">
                 {MODE_SELECTION_OPTIONS.map((opt) => {
                   const selected = modeSelection === opt.id;
                   return (
@@ -953,7 +1489,7 @@ export default function App() {
                       type="button"
                       disabled={!isHost}
                       onClick={() => handleSelectMode(opt.id)}
-                      className={`px-2 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         selected
                           ? 'bg-amber-700 text-stone-50'
                           : 'text-stone-300 hover:bg-stone-800 hover:text-stone-100'
@@ -964,7 +1500,7 @@ export default function App() {
                   );
                 })}
               </div>
-              <p className="mt-2 text-xs leading-relaxed text-stone-400">
+              <p className="mt-1.5 text-xs leading-relaxed text-stone-400">
                 {MODE_SELECTION_OPTIONS.find((m) => m.id === modeSelection)?.descAr}
               </p>
             </div>
@@ -1075,6 +1611,33 @@ export default function App() {
               <span className="hidden text-xs text-amber-200/90 whitespace-nowrap sm:inline">
                 {getModeDefinition(activeMode).nameAr}
               </span>
+              {keysRequired > 0 && (
+                <span className="flex items-center gap-1 rounded border border-amber-500/45 bg-amber-950/70 px-1.5 py-0.5 text-[11px] font-bold text-amber-200">
+                  <KeyRound className="h-3 w-3" />
+                  <span className="tabular-nums">{keysCollected}/{keysRequired}</span>
+                </span>
+              )}
+              {generatorsRequired > 0 && (
+                <span className="flex items-center gap-1 rounded border border-sky-500/45 bg-sky-950/70 px-1.5 py-0.5 text-[11px] font-bold text-sky-200">
+                  <Zap className="h-3 w-3" />
+                  <span className="tabular-nums">{generatorsOn}/{generatorsRequired}</span>
+                </span>
+              )}
+              {exitUnlocked && (
+                <span className="rounded border border-emerald-400/60 bg-emerald-950/80 px-1.5 py-0.5 text-[11px] font-bold text-emerald-200">
+                  باب الخروج مفتوح
+                </span>
+              )}
+              {activeMode === 'hide_seek' && hideSeekPhase && (
+                <span className="rounded border border-purple-400/55 bg-purple-950/75 px-1.5 py-0.5 text-[11px] font-bold text-purple-100">
+                  {seekerId === selfId ? 'أنت الباحث' : hideSeekPhase === 'hiding' ? 'استخبى!' : 'خليك مستخبي'}
+                </span>
+              )}
+              {blackout && (
+                <span className="rounded border border-red-500/70 bg-red-950/80 px-1.5 py-0.5 text-[11px] font-bold text-red-100">
+                  قطع نور
+                </span>
+              )}
               <span className="text-stone-500" aria-hidden="true">·</span>
               <span className="font-mono-code text-xs tracking-wider text-stone-300" dir="ltr">
                 {roomCode}
@@ -1189,6 +1752,60 @@ export default function App() {
                 </button>
               )}
 
+              {!isTouchDevice && toolsEnabled && (
+                <button
+                  type="button"
+                  onClick={() => inputBridgeRef.current.triggerToolUse()}
+                  className="flex h-9 items-center gap-1.5 border border-amber-500/50 bg-[#14110b]/85 px-2.5 text-xs text-amber-100 hover:bg-amber-950/80"
+                  title={`${selfToolMeta.nameAr} (F)`}
+                >
+                  <span>{selfToolMeta.emoji}</span>
+                  <span className="font-mono-code tabular-nums">{selfPlayer?.toolCharges ?? 0}</span>
+                </button>
+              )}
+
+              {!isTouchDevice && (
+                <button
+                  type="button"
+                  onClick={() => inputBridgeRef.current.triggerBanana()}
+                  className="flex h-9 items-center gap-1 border border-yellow-600/45 bg-[#16140b]/85 px-2 text-sm hover:border-yellow-400/70"
+                  title="ارمي قشرة موز (G)"
+                >
+                  <span>🍌</span>
+                </button>
+              )}
+
+              {!isTouchDevice && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setEmoteTrayOpen((v) => !v)}
+                    className="flex h-9 items-center border border-stone-700/70 bg-[#0b0c0e]/80 px-2 text-xs text-stone-300 hover:border-sky-500/50"
+                    title="إيموشنات (1-4)"
+                  >
+                    <Smile className="h-3.5 w-3.5" />
+                  </button>
+                  {emoteTrayOpen && (
+                    <div className="absolute top-11 left-0 z-30 flex gap-1 border border-stone-700 bg-[#0e0f13]/95 p-1 shadow-xl">
+                      {EMOTE_LIST.map((em) => (
+                        <button
+                          key={em.id}
+                          type="button"
+                          onClick={() => {
+                            inputBridgeRef.current.triggerEmote(em.id);
+                            setEmoteTrayOpen(false);
+                          }}
+                          className="flex h-8 w-8 items-center justify-center text-base hover:bg-stone-800"
+                          title={em.labelAr}
+                        >
+                          {em.emoji}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {!isTouchDevice && (
                 <button
                   type="button"
@@ -1200,7 +1817,7 @@ export default function App() {
                         : 'border-amber-500/50 bg-amber-950/75 text-amber-100'
                       : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300'
                   }`}
-                  title="تشغيل/إطفاء الكشاف (F)"
+                  title={`تشغيل/إطفاء الكشاف (${toolsEnabled ? 'Q' : 'F'})`}
                 >
                   {hud.flashlightOn ? (
                     <Flashlight className="h-3.5 w-3.5 shrink-0" />
@@ -1313,11 +1930,13 @@ export default function App() {
               <span aria-hidden="true">·</span>
               <span>Shift جري</span>
               <span aria-hidden="true">·</span>
-              <span>Space نط</span>
-              <span aria-hidden="true">·</span>
               <span>E تفاعل</span>
               <span aria-hidden="true">·</span>
-              <span>F كشاف</span>
+              <span>{toolsEnabled ? 'F أداة · Q كشاف' : 'F كشاف'}</span>
+              <span aria-hidden="true">·</span>
+              <span>G موز</span>
+              <span aria-hidden="true">·</span>
+              <span>1-4 إيموشن</span>
             </div>
           )}
 
@@ -1328,7 +1947,173 @@ export default function App() {
               flashlightOn={hud.flashlightOn}
               battery={hud.battery}
               prompt={hud.prompt}
+              toolsEnabled={toolsEnabled}
+              toolEmoji={selfToolMeta.emoji}
+              toolCharges={selfPlayer?.toolCharges ?? 0}
             />
+          )}
+
+          {/* Story Note reader modal */}
+          {openNote && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 px-4">
+              <div className="w-full max-w-md border border-amber-700/50 bg-[#17130e] p-6 shadow-2xl">
+                <div className="mb-3 flex items-center justify-between border-b border-amber-900/50 pb-2">
+                  <h3 className="font-display text-lg font-bold text-amber-100">{openNote.titleAr}</h3>
+                  <button
+                    type="button"
+                    onClick={() => setOpenNote(null)}
+                    className="p-1 text-stone-400 hover:text-stone-100"
+                    aria-label="إغلاق"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+                <p className="whitespace-pre-line text-sm leading-relaxed text-amber-50/90">
+                  {openNote.bodyAr}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setOpenNote(null)}
+                  className="mt-5 w-full bg-amber-700 py-2 text-xs font-bold text-stone-50 hover:bg-amber-600"
+                >
+                  إغلاق الورقة
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Interactive Puzzle modal */}
+          {activePuzzle && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 px-4">
+              <div className="w-full max-w-md border border-sky-700/50 bg-[#0d1117] p-6 shadow-2xl">
+                <div className="mb-3 flex items-center justify-between border-b border-stone-800 pb-2">
+                  <h3 className="font-display text-lg font-bold text-sky-100">
+                    {activePuzzle.titleAr}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setOpenPuzzleId(null)}
+                    className="p-1 text-stone-400 hover:text-stone-100"
+                    aria-label="إغلاق"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+                <p className="text-sm text-stone-200">{activePuzzle.promptAr}</p>
+                <p className="mt-2 border border-stone-800 bg-black/40 p-2.5 text-xs text-amber-200">
+                  {activePuzzle.clueDisplay || activePuzzle.hintAr}
+                </p>
+
+                {activePuzzle.kind === 'dual_button' || activePuzzle.kind === 'books' || activePuzzle.kind === 'map_pieces' ? (
+                  <div className="mt-4 space-y-2 text-xs text-stone-300">
+                    <p>
+                      التقدم: <span className="font-mono-code font-bold text-amber-300">{activePuzzle.progress} / {activePuzzle.total}</span>
+                    </p>
+                    {activePuzzle.secondaryPoints?.map((pt) => (
+                      <div key={pt.id} className="flex items-center justify-between border border-stone-800 bg-[#12161d] px-3 py-2">
+                        <span>{pt.labelAr}</span>
+                        <span className={pt.active ? 'text-emerald-400' : 'text-stone-500'}>
+                          {pt.active ? '✓' : 'لسه'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : activePuzzle.options && activePuzzle.options.length > 0 ? (
+                  <div className="mt-4 space-y-3">
+                    {activePuzzle.kind === 'sequence' || activePuzzle.kind === 'rhythm' ? (
+                      <>
+                        <div className="flex flex-wrap gap-2">
+                          {activePuzzle.options.map((opt, idx) => (
+                            <button
+                              key={opt}
+                              type="button"
+                              onClick={() => {
+                                if (activePuzzle.id === 'pz-house-piano') {
+                                  soundEngine.playPianoNote(idx);
+                                }
+                                setPuzzleSeqInput((prev) => [...prev, opt]);
+                              }}
+                              className="flex-1 border border-stone-600 bg-[#151a24] px-3 py-2.5 text-sm font-bold text-stone-100 hover:border-sky-400"
+                            >
+                              {opt}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center justify-between bg-black/40 px-3 py-2 text-xs text-amber-200">
+                          <span>الاختيار: {puzzleSeqInput.join(' - ') || '—'}</span>
+                          <button
+                            type="button"
+                            onClick={() => setPuzzleSeqInput([])}
+                            className="text-stone-400 hover:text-stone-100"
+                          >
+                            مسح
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            socketRef.current?.send({
+                              type: 'puzzle:submit',
+                              puzzleId: activePuzzle.id,
+                              answer: puzzleSeqInput.join(','),
+                            })
+                          }
+                          className="w-full bg-sky-700 py-2.5 text-xs font-bold text-white hover:bg-sky-600"
+                        >
+                          تأكيد الترتيب
+                        </button>
+                      </>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        {activePuzzle.options.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() =>
+                              socketRef.current?.send({
+                                type: 'puzzle:submit',
+                                puzzleId: activePuzzle.id,
+                                answer: opt,
+                              })
+                            }
+                            className="border border-stone-600 bg-[#151a24] px-3 py-2.5 text-xs font-medium text-stone-100 hover:border-sky-400 hover:bg-sky-950/60"
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <form
+                    className="mt-4 flex gap-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      socketRef.current?.send({
+                        type: 'puzzle:submit',
+                        puzzleId: activePuzzle.id,
+                        answer: puzzleInput.trim(),
+                      });
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={puzzleInput}
+                      onChange={(e) => setPuzzleInput(e.target.value)}
+                      placeholder={activePuzzle.kind === 'clock' ? 'مثال: 03:15' : 'اكتب الكود...'}
+                      dir="ltr"
+                      className="font-mono-code flex-1 border border-stone-700 bg-[#141820] px-3 py-2 text-center text-sm text-stone-100 outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="submit"
+                      className="bg-sky-700 px-4 py-2 text-xs font-bold text-white hover:bg-sky-600"
+                    >
+                      تأكيد
+                    </button>
+                  </form>
+                )}
+              </div>
+            </div>
           )}
 
           {connStatus !== 'connected' && (
@@ -1349,6 +2134,16 @@ export default function App() {
             </div>
           )}
         </>
+      )}
+
+      {/* END OF ROUND SCREEN (funny awards + replay canvas) */}
+      {screen === 'ended' && endSummary && (
+        <EndRoundModal
+          summary={endSummary}
+          isHost={isHost}
+          onRestart={handleRestartRound}
+          onLeave={handleLeaveRoom}
+        />
       )}
     </div>
   );

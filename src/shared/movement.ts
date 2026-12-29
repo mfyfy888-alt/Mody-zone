@@ -4,6 +4,7 @@ import {
   WALK_SPEED,
   resolveCircleCollisions,
 } from './houseMap.ts';
+import { resolveCircleCollisionsForMap, type MapDefinition } from './maps/index.ts';
 
 export const GROUND_ACCEL = 26;
 export const GROUND_DECEL = 20;
@@ -42,6 +43,7 @@ export function stepPlayerPhysics(
   input: MoveInput,
   dt: number,
   openDoors: Record<string, boolean>,
+  map?: MapDefinition,
 ): boolean {
   const clampedDt = Math.min(0.05, Math.max(0.001, dt));
 
@@ -128,7 +130,9 @@ export function stepPlayerPhysics(
   const prevZ = state.z;
   const nextX = state.x + state.vx * clampedDt;
   const nextZ = state.z + state.vz * clampedDt;
-  const resolved = resolveCircleCollisions(nextX, nextZ, PLAYER_RADIUS, openDoors);
+  const resolved = map
+    ? resolveCircleCollisionsForMap(map, nextX, nextZ, PLAYER_RADIUS, openDoors)
+    : resolveCircleCollisions(nextX, nextZ, PLAYER_RADIUS, openDoors);
 
   // If pushed back sharply by a wall, bleed velocity along that axis so sliding feels smooth
   const dx = resolved.x - prevX;
