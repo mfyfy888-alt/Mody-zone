@@ -189,6 +189,7 @@ export class GameRoom extends DurableObject<Env> {
   private rooms = new Map<string, ServerRoom>();
   private clientRoomMap = new Map<WebSocket, { roomCode: string; playerId: string }>();
   private wsAssignedCode = new Map<WebSocket, string>();
+  private emptyRoomTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private reservedCode: string | null = null;
   private reservedUntil = 0;
   private tickInterval: ReturnType<typeof setInterval> | null = null;
@@ -352,7 +353,15 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  private removeClientFromRoom(ws: WebSocket): void {
+  private clearEmptyRoomTimer(code: string): void {
+    const existing = this.emptyRoomTimers.get(code);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.emptyRoomTimers.delete(code);
+    }
+  }
+
+  private removeClientFromRoom(ws: WebSocket, immediateCleanup = false): void {
     const ref = this.clientRoomMap.get(ws);
     if (!ref) return;
     this.clientRoomMap.delete(ws);
@@ -372,13 +381,33 @@ export class GameRoom extends DurableObject<Env> {
     room.players.delete(ref.playerId);
 
     if (room.players.size === 0) {
-      this.rooms.delete(room.code);
-      if (this.reservedCode === room.code) {
-        this.reservedCode = null;
-        this.reservedUntil = 0;
+      if (immediateCleanup) {
+        this.clearEmptyRoomTimer(room.code);
+        this.rooms.delete(room.code);
+        if (this.reservedCode === room.code) {
+          this.reservedCode = null;
+          this.reservedUntil = 0;
+        }
+        this.deleteRoomMeta(room.code);
+        this.stopTickLoopIfIdle();
+      } else {
+        // Keep room alive briefly (20s) so a player with a dropped connection can rejoin
+        this.clearEmptyRoomTimer(room.code);
+        const timer = setTimeout(() => {
+          this.emptyRoomTimers.delete(room.code);
+          const current = this.rooms.get(room.code);
+          if (current && current.players.size === 0) {
+            this.rooms.delete(room.code);
+            if (this.reservedCode === room.code) {
+              this.reservedCode = null;
+              this.reservedUntil = 0;
+            }
+            this.deleteRoomMeta(room.code);
+            this.stopTickLoopIfIdle();
+          }
+        }, 20_000);
+        this.emptyRoomTimers.set(room.code, timer);
       }
-      this.deleteRoomMeta(room.code);
-      this.stopTickLoopIfIdle();
       return;
     }
 
@@ -490,7 +519,9 @@ export class GameRoom extends DurableObject<Env> {
         return;
       }
 
-      this.removeClientFromRoom(ws);
+      this.removeClientFromRoom(ws, true);
+      this.clearEmptyRoomTimer(code);
+      const wasEmpty = room.players.size === 0;
       const playerId = crypto.randomUUID();
       const spawn = pickSpawn(room.players.size);
       const now = Date.now();
@@ -523,6 +554,9 @@ export class GameRoom extends DurableObject<Env> {
       };
 
       room.players.set(playerId, player);
+      if (wasEmpty) {
+        room.hostId = playerId;
+      }
       this.clientRoomMap.set(ws, { roomCode: code, playerId });
       this.startTickLoop();
       this.sendJson(ws, { type: 'room:joined', selfId: playerId, snapshot: toRoomSnapshot(room) });
@@ -531,7 +565,7 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     if (msg.type === 'room:leave') {
-      this.removeClientFromRoom(ws);
+      this.removeClientFromRoom(ws, true);
       return;
     }
 

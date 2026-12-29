@@ -31,6 +31,8 @@ export interface WardrobeRig {
   leftDoor: THREE.Object3D;
   rightDoor: THREE.Object3D;
   occupied: boolean;
+  doorAngle: number;
+  swingTimer: number;
 }
 
 export interface SconceRig {
@@ -461,6 +463,8 @@ export function buildAbandonedHouse(
       leftDoor: leftPivot,
       rightDoor: rightPivot,
       occupied: false,
+      doorAngle: 0,
+      swingTimer: 0,
     });
   }
 

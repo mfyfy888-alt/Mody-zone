@@ -27,6 +27,7 @@ export interface InteractionPrompt {
 export interface HudTelemetry {
   roomName: string;
   flashlightOn: boolean;
+  battery: number;
   hiding: boolean;
   pointerLocked: boolean;
   prompt: InteractionPrompt | null;
@@ -285,10 +286,13 @@ export function HorrorViewport({
     let localYaw = 0;
     let localPitch = 0;
     let flashlightOn = true;
+    let batteryLevel = 100;
+    let batteryRechargeDelay = 0;
     let pointerLocked = false;
     let draggingLook = false;
     let lastDragX = 0;
     let lastDragY = 0;
+    const prevWardrobesOccupied = new Map<string, boolean>();
 
     // Input buffer for 30Hz send & server reconciliation
     let seq = 0;
@@ -413,12 +417,14 @@ export function HorrorViewport({
       const self = state.selfId ? state.players.find((p) => p.id === state.selfId) : undefined;
       const hiding = Boolean(self?.hidingInWardrobeId);
       const roomName = getRoomNameAt(kin.x, kin.z);
-      const sig = `${roomName}|${flashlightOn}|${hiding}|${pointerLocked}|${currentFps}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
+      const batteryInt = Math.round(batteryLevel);
+      const sig = `${roomName}|${flashlightOn}|${batteryInt}|${hiding}|${pointerLocked}|${currentFps}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
       if (force || sig !== lastHudSignature) {
         lastHudSignature = sig;
         callbacksRef.current.onHudChange({
           roomName,
           flashlightOn,
+          battery: batteryInt,
           hiding,
           pointerLocked,
           prompt: curPrompt,
@@ -484,7 +490,14 @@ export function HorrorViewport({
     };
 
     const toggleFlashlight = () => {
+      if (!flashlightOn && batteryLevel < 8) {
+        soundEngine.playFlashlightClick(false);
+        return;
+      }
       flashlightOn = !flashlightOn;
+      if (!flashlightOn) {
+        batteryRechargeDelay = 0.7;
+      }
       soundEngine.playFlashlightClick(flashlightOn);
       callbacksRef.current.onToggleFlashlight(flashlightOn);
       emitHudIfChanged(true);
@@ -811,7 +824,26 @@ export function HorrorViewport({
       }
 
       for (const [wid, wrig] of house.wardrobes.entries()) {
-        wrig.occupied = Boolean(state.wardrobesOccupied[wid]);
+        const occupied = Boolean(state.wardrobesOccupied[wid]);
+        const prev = prevWardrobesOccupied.get(wid);
+        if (prev !== undefined && prev !== occupied) {
+          // Swing both slatted wardrobe doors wide open when someone enters or exits
+          wrig.swingTimer = 0.9;
+        }
+        prevWardrobesOccupied.set(wid, occupied);
+        wrig.occupied = occupied;
+
+        if (wrig.swingTimer > 0) {
+          wrig.swingTimer = Math.max(0, wrig.swingTimer - dt);
+        }
+        const selfHidingHere =
+          state.selfId && state.wardrobesOccupied[wid] === state.selfId;
+        const targetOpen =
+          wrig.swingTimer > 0 ? 1.15 : selfHidingHere ? 0.06 : 0;
+        wrig.doorAngle = THREE.MathUtils.damp(wrig.doorAngle, targetOpen, 8.5, dt);
+        // Outward swing toward local -Z front face
+        wrig.leftDoor.rotation.y = wrig.doorAngle;
+        wrig.rightDoor.rotation.y = -wrig.doorAngle;
       }
 
       // 4. Local Player Prediction, Reconciliation & Smooth Camera Follow
@@ -833,6 +865,8 @@ export function HorrorViewport({
           localYaw = self.yaw;
           localPitch = self.pitch;
           flashlightOn = self.flashlightOn;
+          batteryLevel = 100;
+          batteryRechargeDelay = 0;
           pendingInputs = [];
           errX = errY = errZ = 0;
           lastLocalStepCycle = Math.floor((bobTime + Math.PI * 0.5) / (Math.PI * 2));
@@ -1058,15 +1092,41 @@ export function HorrorViewport({
         );
         hemi.intensity = THREE.MathUtils.damp(hemi.intensity, targetHemi, 6, dt);
 
+        // Battery drain while ON, slow recharge while OFF or hiding
+        if (flashlightOn && !isHiding && !blindActive) {
+          batteryLevel = Math.max(0, batteryLevel - 2.6 * dt);
+          batteryRechargeDelay = 0.7;
+          if (batteryLevel <= 0) {
+            batteryLevel = 0;
+            flashlightOn = false;
+            soundEngine.playFlashlightClick(false);
+            callbacksRef.current.onToggleFlashlight(false);
+          }
+        } else if (batteryLevel < 100) {
+          if (batteryRechargeDelay > 0) {
+            batteryRechargeDelay = Math.max(0, batteryRechargeDelay - dt);
+          } else {
+            batteryLevel = Math.min(100, batteryLevel + 1.5 * dt);
+          }
+        }
+
+        // Realistic low-battery flicker below 22%
+        let batteryFlicker = 1;
+        if (flashlightOn && !isHiding && !blindActive && batteryLevel < 22) {
+          const lowFactor = 1 - batteryLevel / 22;
+          const wave = Math.sin(elapsed * 34) * Math.sin(elapsed * 19 + 1.3);
+          batteryFlicker = wave > 0.65 - lowFactor * 0.35 ? 0.25 : 1;
+        }
+
         _camForward.set(0, 0, -1).applyEuler(camera.rotation);
         _targetPos.copy(camera.position).addScaledVector(_camForward, 10);
         flashPos.lerp(camera.position, Math.min(1, dt * 18));
         flashTarget.lerp(_targetPos, Math.min(1, dt * 15));
         flashlight.position.copy(flashPos);
         flashlight.target.position.copy(flashTarget);
-        flashlight.intensity = blindActive ? 0 : flashlightOn && !isHiding ? 20 : 0;
+        flashlight.intensity = blindActive ? 0 : flashlightOn && !isHiding ? 20 * batteryFlicker : 0;
         selfBounce.position.copy(camera.position);
-        selfBounce.intensity = blindActive ? 0.06 : isHiding ? 0.35 : flashlightOn ? 1.05 : 0.45;
+        selfBounce.intensity = blindActive ? 0.06 : isHiding ? 0.35 : flashlightOn ? 1.05 * batteryFlicker : 0.45;
 
         soundEngine.updateListener(
           camera.position.x,

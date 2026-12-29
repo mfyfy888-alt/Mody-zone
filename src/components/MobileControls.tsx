@@ -5,12 +5,14 @@ import type { InputBridge, InteractionPrompt } from '../game/HorrorViewport';
 interface MobileControlsProps {
   inputBridgeRef: React.MutableRefObject<InputBridge>;
   flashlightOn: boolean;
+  battery: number;
   prompt: InteractionPrompt | null;
 }
 
 export function MobileControls({
   inputBridgeRef,
   flashlightOn,
+  battery,
   prompt,
 }: MobileControlsProps) {
   const baseRef = useRef<HTMLDivElement | null>(null);
@@ -135,14 +137,24 @@ export function MobileControls({
         <button
           type="button"
           onClick={() => inputBridgeRef.current.toggleFlashlight()}
-          className={`flex h-13 w-13 items-center justify-center rounded-full border transition-colors active:scale-95 ${
+          className={`flex h-13 w-13 flex-col items-center justify-center gap-0.5 rounded-full border transition-colors active:scale-95 ${
             flashlightOn
-              ? 'border-amber-400/60 bg-amber-900/65 text-amber-100'
+              ? battery < 20
+                ? 'border-red-400/75 bg-red-950/75 text-red-100'
+                : 'border-amber-400/60 bg-amber-900/65 text-amber-100'
               : 'border-stone-500/40 bg-[#0b0c0e]/80 text-stone-300'
           }`}
           aria-label="تبديل الكشاف"
         >
-          {flashlightOn ? <Flashlight className="h-5 w-5" /> : <FlashlightOff className="h-5 w-5" />}
+          {flashlightOn ? <Flashlight className="h-4 w-4" /> : <FlashlightOff className="h-4 w-4" />}
+          <span
+            className={`font-mono-code text-[9px] leading-none tabular-nums ${
+              battery < 20 ? 'text-red-300' : battery < 40 ? 'text-amber-300' : 'text-stone-300'
+            }`}
+            dir="ltr"
+          >
+            {battery}%
+          </span>
         </button>
       </div>
     </div>

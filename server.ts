@@ -88,6 +88,15 @@ const rooms = new Map<string, ServerRoom>();
 const clientRoomMap = new Map<WebSocket, { roomCode: string; playerId: string }>();
 const wsAssignedCode = new Map<WebSocket, string>();
 const reservedCodes = new Map<string, number>();
+const emptyRoomTimers = new Map<string, NodeJS.Timeout>();
+
+function clearEmptyRoomTimer(code: string): void {
+  const t = emptyRoomTimers.get(code);
+  if (t !== undefined) {
+    clearTimeout(t);
+    emptyRoomTimers.delete(code);
+  }
+}
 
 function cleanupExpiredReservations(): void {
   const now = Date.now();
@@ -220,7 +229,7 @@ function pickColor(room: ServerRoom): string {
   return PLAYER_COLORS[room.players.size % PLAYER_COLORS.length];
 }
 
-function removeClientFromRoom(ws: WebSocket): void {
+function removeClientFromRoom(ws: WebSocket, immediateCleanup = false): void {
   const ref = clientRoomMap.get(ws);
   if (!ref) return;
   clientRoomMap.delete(ws);
@@ -240,7 +249,20 @@ function removeClientFromRoom(ws: WebSocket): void {
   room.players.delete(ref.playerId);
 
   if (room.players.size === 0) {
-    rooms.delete(room.code);
+    if (immediateCleanup) {
+      clearEmptyRoomTimer(room.code);
+      rooms.delete(room.code);
+    } else {
+      clearEmptyRoomTimer(room.code);
+      const timer = setTimeout(() => {
+        emptyRoomTimers.delete(room.code);
+        const current = rooms.get(room.code);
+        if (current && current.players.size === 0) {
+          rooms.delete(room.code);
+        }
+      }, 20_000);
+      emptyRoomTimers.set(room.code, timer);
+    }
     return;
   }
 
@@ -337,7 +359,9 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       return;
     }
 
-    removeClientFromRoom(ws);
+    removeClientFromRoom(ws, true);
+    clearEmptyRoomTimer(code);
+    const wasEmpty = room.players.size === 0;
     const playerId = crypto.randomUUID();
     const spawn = pickSpawn(room.players.size);
     const now = Date.now();
@@ -370,6 +394,9 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     };
 
     room.players.set(playerId, player);
+    if (wasEmpty) {
+      room.hostId = playerId;
+    }
     clientRoomMap.set(ws, { roomCode: code, playerId });
     sendJson(ws, { type: 'room:joined', selfId: playerId, snapshot: toRoomSnapshot(room) });
     broadcast(room, { type: 'player:joined', player: toPlayerSnapshot(player) }, playerId);
@@ -377,7 +404,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
   }
 
   if (msg.type === 'room:leave') {
-    removeClientFromRoom(ws);
+    removeClientFromRoom(ws, true);
     return;
   }
 

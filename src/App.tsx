@@ -8,8 +8,10 @@ import {
   Flashlight,
   FlashlightOff,
   LogOut,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Smartphone,
   Volume2,
   VolumeX,
@@ -39,6 +41,7 @@ type ScreenMode = 'home' | 'lobby' | 'exploring';
 const DEFAULT_HUD: HudTelemetry = {
   roomName: 'البهو الرئيسي',
   flashlightOn: true,
+  battery: 100,
   hiding: false,
   pointerLocked: false,
   prompt: null,
@@ -78,8 +81,10 @@ export default function App() {
 
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [showMobileControls, setShowMobileControls] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const audioToastTimerRef = useRef<number | null>(null);
+  const rejoiningRef = useRef(false);
 
   const socketRef = useRef<GameSocket | null>(null);
   const micMonitorRef = useRef<MicLevelMonitor | null>(null);
@@ -124,9 +129,18 @@ export default function App() {
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
     window.addEventListener('keydown', unlockOnce, { passive: true });
 
+    const syncFullscreen = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+
     return () => {
       window.removeEventListener('pointerdown', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
       if (audioToastTimerRef.current !== null) {
         window.clearTimeout(audioToastTimerRef.current);
       }
@@ -169,12 +183,37 @@ export default function App() {
       switch (msg.type) {
         case 'error':
           setErrorMsg(msg.message);
+          if (rejoiningRef.current && msg.message.includes('غير موجود')) {
+            rejoiningRef.current = false;
+            socketRef.current?.clearActiveSession();
+            syncRef.current.phase = 'home';
+            syncRef.current.selfId = null;
+            setSelfId(null);
+            setRoomCode('');
+            setScreen('home');
+          }
           break;
 
-        case 'room:joined':
+        case 'room:joined': {
           setErrorMsg(null);
+          const myPlayer = msg.snapshot.players.find((p) => p.id === msg.selfId);
+          if (myPlayer) {
+            socketRef.current?.setActiveSession(msg.snapshot.code, myPlayer.name);
+            setPlayerName((prev) => prev || myPlayer.name);
+          }
+          if (rejoiningRef.current) {
+            rejoiningRef.current = false;
+            setAudioTestMsg('تم الرجوع لنفس الأوضة');
+            if (audioToastTimerRef.current !== null) {
+              window.clearTimeout(audioToastTimerRef.current);
+            }
+            audioToastTimerRef.current = window.setTimeout(() => {
+              setAudioTestMsg(null);
+            }, 2200);
+          }
           applyRoomSnapshot(msg.snapshot, msg.selfId);
           break;
+        }
 
         case 'room:state':
           applyRoomSnapshot(msg.snapshot);
@@ -269,6 +308,9 @@ export default function App() {
 
     const socket = new GameSocket(handleMessage, (status) => {
       setConnStatus(status);
+      if (status === 'disconnected' && socket.getActiveSession()?.code) {
+        rejoiningRef.current = true;
+      }
       if (status === 'connected') {
         socket.send({ type: 'net:ping', sentAt: performance.now() });
       }
@@ -352,6 +394,44 @@ export default function App() {
   const handleToggleMute = () => {
     void soundEngine.unlock();
     setMuted(soundEngine.toggleMute());
+  };
+
+  const handleToggleFullscreen = async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const root = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    const active = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+
+    try {
+      if (!active) {
+        if (root.requestFullscreen) {
+          await root.requestFullscreen();
+        } else if (root.webkitRequestFullscreen) {
+          await root.webkitRequestFullscreen();
+        }
+        // Lock screen to landscape on mobile devices when supported
+        const orientation = window.screen.orientation as ScreenOrientation & {
+          lock?: (type: string) => Promise<void>;
+        };
+        if (isTouchDevice && orientation?.lock) {
+          await orientation.lock('landscape').catch(() => {});
+        }
+      } else {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+        const orientation = window.screen.orientation as ScreenOrientation & { unlock?: () => void };
+        orientation?.unlock?.();
+      }
+    } catch {
+      // Browser/iframe blocked fullscreen or orientation lock
+    }
   };
 
   const handleSelectMode = (mode: GameModeSelection) => {
@@ -591,6 +671,14 @@ export default function App() {
                   title={muted ? 'شغّل الصوت' : 'اكتم الصوت'}
                 >
                   {muted ? <VolumeX className="h-3.5 w-3.5 text-red-400" /> : <Volume2 className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleFullscreen}
+                  className="flex h-7 w-7 items-center justify-center border border-stone-700/80 bg-[#141418] text-stone-300 transition-colors hover:border-amber-500/60 hover:text-amber-100"
+                  title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة بالعرض'}
+                >
+                  {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                 </button>
               </div>
             </div>
@@ -879,20 +967,50 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => inputBridgeRef.current.toggleFlashlight()}
-                  className={`flex h-9 items-center gap-1.5 border px-2.5 text-xs transition-colors ${
+                  className={`flex h-9 items-center gap-2 border px-2.5 text-xs transition-colors ${
                     hud.flashlightOn
-                      ? 'border-amber-500/50 bg-amber-950/75 text-amber-100'
+                      ? hud.battery < 20
+                        ? 'border-red-500/70 bg-red-950/75 text-red-100'
+                        : 'border-amber-500/50 bg-amber-950/75 text-amber-100'
                       : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300'
                   }`}
                   title="تشغيل/إطفاء الكشاف (F)"
                 >
                   {hud.flashlightOn ? (
-                    <Flashlight className="h-3.5 w-3.5" />
+                    <Flashlight className="h-3.5 w-3.5 shrink-0" />
                   ) : (
-                    <FlashlightOff className="h-3.5 w-3.5" />
+                    <FlashlightOff className="h-3.5 w-3.5 shrink-0" />
                   )}
+                  <span className="h-1.5 w-10 overflow-hidden bg-stone-800" dir="ltr">
+                    <span
+                      className={`block h-full transition-all duration-150 ${
+                        hud.battery < 20
+                          ? 'bg-red-500'
+                          : hud.battery < 40
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400'
+                      }`}
+                      style={{ width: `${hud.battery}%` }}
+                    />
+                  </span>
+                  <span className="font-mono-code text-[11px] tabular-nums" dir="ltr">
+                    {hud.battery}%
+                  </span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                className={`flex h-9 items-center justify-center border px-2.5 text-xs transition-colors ${
+                  isFullscreen
+                    ? 'border-amber-500/50 bg-amber-950/70 text-amber-100'
+                    : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-amber-500/60'
+                }`}
+                title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة وقفل بالعرض'}
+              >
+                {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
 
               <button
                 type="button"
@@ -958,8 +1076,15 @@ export default function App() {
             <MobileControls
               inputBridgeRef={inputBridgeRef}
               flashlightOn={hud.flashlightOn}
+              battery={hud.battery}
               prompt={hud.prompt}
             />
+          )}
+
+          {connStatus !== 'connected' && (
+            <div className="pointer-events-none fixed left-1/2 top-16 z-30 -translate-x-1/2 border border-amber-600/70 bg-[#1a1308]/92 px-4 py-2 text-xs text-amber-200">
+              انقطع الاتصال — جاري الرجوع لنفس الأوضة...
+            </div>
           )}
 
           {audioTestMsg && (
