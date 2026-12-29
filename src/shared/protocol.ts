@@ -34,6 +34,18 @@ export interface RoomSnapshot {
   wardrobesOccupied: Record<string, string>; // wardrobeId -> playerId
 }
 
+export interface RtcSessionDesc {
+  type: string;
+  sdp?: string;
+}
+
+export interface RtcIceCandidate {
+  candidate?: string;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
+  usernameFragment?: string | null;
+}
+
 export type ClientMessage =
   | { type: 'room:create'; name: string }
   | { type: 'room:join'; code: string; name: string }
@@ -55,6 +67,9 @@ export type ClientMessage =
   | { type: 'door:toggle'; doorId: string }
   | { type: 'wardrobe:toggle'; wardrobeId: string }
   | { type: 'sound:voice'; level: number }
+  | { type: 'rtc:offer'; targetId: string; sdp: RtcSessionDesc }
+  | { type: 'rtc:answer'; targetId: string; sdp: RtcSessionDesc }
+  | { type: 'rtc:ice'; targetId: string; candidate: RtcIceCandidate }
   | { type: 'net:ping'; sentAt: number };
 
 export type ServerMessage =
@@ -66,6 +81,9 @@ export type ServerMessage =
   | { type: 'door:updated'; doorId: string; open: boolean }
   | { type: 'wardrobe:updated'; wardrobeId: string; playerId: string | null }
   | { type: 'sound:wave'; wave: SoundWaveEvent }
+  | { type: 'rtc:offer'; fromId: string; sdp: RtcSessionDesc }
+  | { type: 'rtc:answer'; fromId: string; sdp: RtcSessionDesc }
+  | { type: 'rtc:ice'; fromId: string; candidate: RtcIceCandidate }
   | { type: 'player:joined'; player: PlayerSnapshot }
   | { type: 'player:left'; playerId: string; hostId: string }
   | { type: 'net:pong'; sentAt: number; serverTime: number };

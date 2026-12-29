@@ -453,6 +453,30 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       break;
     }
 
+    case 'rtc:offer': {
+      const target = room.players.get(msg.targetId);
+      if (target && target.id !== player.id) {
+        sendJson(target.ws, { type: 'rtc:offer', fromId: player.id, sdp: msg.sdp });
+      }
+      break;
+    }
+
+    case 'rtc:answer': {
+      const target = room.players.get(msg.targetId);
+      if (target && target.id !== player.id) {
+        sendJson(target.ws, { type: 'rtc:answer', fromId: player.id, sdp: msg.sdp });
+      }
+      break;
+    }
+
+    case 'rtc:ice': {
+      const target = room.players.get(msg.targetId);
+      if (target && target.id !== player.id) {
+        sendJson(target.ws, { type: 'rtc:ice', fromId: player.id, candidate: msg.candidate });
+      }
+      break;
+    }
+
     case 'player:input': {
       const now = Date.now();
       // Refill anti-speedhack simulation budget (up to 0.28s burst cushion for jitter)

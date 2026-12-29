@@ -7,14 +7,14 @@ import {
   EyeOff,
   Flashlight,
   FlashlightOff,
+  HeadphoneOff,
+  Headphones,
   LogOut,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
   Smartphone,
-  Volume2,
-  VolumeX,
 } from 'lucide-react';
 import { MobileControls } from './components/MobileControls';
 import { ModyZoneLogo } from './components/ModyZoneLogo';
@@ -24,9 +24,9 @@ import {
   type InputBridge,
   type WorldSyncState,
 } from './game/HorrorViewport';
-import { MicLevelMonitor } from './game/micLevelMonitor';
 import { GameSocket, type ConnectionState } from './game/network';
 import { soundEngine } from './game/soundEngine';
+import { VoiceChatManager } from './game/voiceChat';
 import { DOORS, WARDROBES } from './shared/houseMap';
 import {
   MODE_SELECTION_OPTIONS,
@@ -76,18 +76,18 @@ export default function App() {
   const [blindVisionPreview, setBlindVisionPreview] = useState(false);
   const [micOn, setMicOn] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
-  const [muted, setMuted] = useState(() => soundEngine.isMuted());
-  const [audioTestMsg, setAudioTestMsg] = useState<string | null>(null);
+  const [deafened, setDeafened] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [showMobileControls, setShowMobileControls] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const audioToastTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const rejoiningRef = useRef(false);
 
   const socketRef = useRef<GameSocket | null>(null);
-  const micMonitorRef = useRef<MicLevelMonitor | null>(null);
+  const voiceRef = useRef<VoiceChatManager | null>(null);
   const syncRef = useRef<WorldSyncState>({
     phase: 'home',
     activeMode: 'classic',
@@ -123,6 +123,7 @@ export default function App() {
 
     const unlockOnce = () => {
       void soundEngine.unlock();
+      voiceRef.current?.unlockPlayback();
       window.removeEventListener('pointerdown', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
     };
@@ -141,8 +142,8 @@ export default function App() {
       window.removeEventListener('keydown', unlockOnce);
       document.removeEventListener('fullscreenchange', syncFullscreen);
       document.removeEventListener('webkitfullscreenchange', syncFullscreen);
-      if (audioToastTimerRef.current !== null) {
-        window.clearTimeout(audioToastTimerRef.current);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
       }
     };
   }, []);
@@ -203,19 +204,24 @@ export default function App() {
           }
           if (rejoiningRef.current) {
             rejoiningRef.current = false;
-            setAudioTestMsg('تم الرجوع لنفس الأوضة');
-            if (audioToastTimerRef.current !== null) {
-              window.clearTimeout(audioToastTimerRef.current);
+            setToastMsg('تم الرجوع لنفس الأوضة');
+            if (toastTimerRef.current !== null) {
+              window.clearTimeout(toastTimerRef.current);
             }
-            audioToastTimerRef.current = window.setTimeout(() => {
-              setAudioTestMsg(null);
+            toastTimerRef.current = window.setTimeout(() => {
+              setToastMsg(null);
             }, 2200);
           }
+          voiceRef.current?.setSelfId(msg.selfId);
+          voiceRef.current?.syncPeers(msg.snapshot.players);
+          voiceRef.current?.updateProximity(msg.snapshot.players, msg.snapshot.phase === 'lobby');
           applyRoomSnapshot(msg.snapshot, msg.selfId);
           break;
         }
 
         case 'room:state':
+          voiceRef.current?.syncPeers(msg.snapshot.players);
+          voiceRef.current?.updateProximity(msg.snapshot.players, msg.snapshot.phase === 'lobby');
           applyRoomSnapshot(msg.snapshot);
           break;
 
@@ -231,6 +237,18 @@ export default function App() {
           if (pending.length > 32) pending.shift();
           break;
         }
+
+        case 'rtc:offer':
+          void voiceRef.current?.handleOffer(msg.fromId, msg.sdp);
+          break;
+
+        case 'rtc:answer':
+          void voiceRef.current?.handleAnswer(msg.fromId, msg.sdp);
+          break;
+
+        case 'rtc:ice':
+          void voiceRef.current?.handleIce(msg.fromId, msg.candidate);
+          break;
 
         case 'net:pong': {
           const nowPerf = performance.now();
@@ -264,6 +282,9 @@ export default function App() {
           const buf = syncRef.current.snapshotBuffer;
           buf.push({ t: nowPerf, serverTime: msg.t, players: msg.players });
           if (buf.length > 18) buf.shift();
+
+          // Update proximity voice attenuation smoothly
+          voiceRef.current?.updateProximity(msg.players, syncRef.current.phase === 'lobby');
           break;
         }
 
@@ -294,6 +315,7 @@ export default function App() {
           if (!exists) {
             syncRef.current.players = [...syncRef.current.players, msg.player];
             setPlayers(syncRef.current.players);
+            voiceRef.current?.syncPeers(syncRef.current.players);
           }
           break;
         }
@@ -302,6 +324,7 @@ export default function App() {
           syncRef.current.players = syncRef.current.players.filter((p) => p.id !== msg.playerId);
           setPlayers(syncRef.current.players);
           setHostId(msg.hostId);
+          voiceRef.current?.removePeer(msg.playerId);
           break;
       }
     };
@@ -316,6 +339,14 @@ export default function App() {
       }
     });
     socketRef.current = socket;
+
+    const voice = new VoiceChatManager(
+      (rtcMsg) => socket.send(rtcMsg),
+      (level) => setMicLevel(level),
+      (level) => socket.send({ type: 'sound:voice', level }),
+    );
+    voiceRef.current = voice;
+
     socket.connect();
 
     const pingInterval = window.setInterval(() => {
@@ -324,8 +355,8 @@ export default function App() {
 
     return () => {
       window.clearInterval(pingInterval);
-      micMonitorRef.current?.stop();
-      micMonitorRef.current = null;
+      voice.dispose();
+      voiceRef.current = null;
       socket.disconnect();
       socketRef.current = null;
     };
@@ -365,35 +396,11 @@ export default function App() {
 
   const handleStartExplore = () => {
     void soundEngine.unlock();
+    voiceRef.current?.unlockPlayback();
     socketRef.current?.send({ type: 'room:start' });
     if (!isTouchDevice) {
       inputBridgeRef.current.requestLock();
     }
-  };
-
-  const showAudioFeedback = (text: string) => {
-    setAudioTestMsg(text);
-    if (audioToastTimerRef.current !== null) {
-      window.clearTimeout(audioToastTimerRef.current);
-    }
-    audioToastTimerRef.current = window.setTimeout(() => {
-      setAudioTestMsg(null);
-    }, 2400);
-  };
-
-  const handleTestSound = async () => {
-    const ok = await soundEngine.playTestSequence();
-    setMuted(soundEngine.isMuted());
-    if (ok) {
-      showAudioFeedback('الصوت شغال — خطوات وباب وإزاز');
-    } else {
-      showAudioFeedback('المتصفح منع الصوت، دوس مرة تانية');
-    }
-  };
-
-  const handleToggleMute = () => {
-    void soundEngine.unlock();
-    setMuted(soundEngine.toggleMute());
   };
 
   const handleToggleFullscreen = async () => {
@@ -440,30 +447,32 @@ export default function App() {
   };
 
   const handleToggleMic = async () => {
+    void soundEngine.unlock();
+    const voice = voiceRef.current;
+    if (!voice) return;
     if (micOn) {
-      micMonitorRef.current?.stop();
+      voice.disableMic();
       setMicOn(false);
       setMicLevel(0);
       return;
     }
     setErrorMsg(null);
-    if (!micMonitorRef.current) {
-      micMonitorRef.current = new MicLevelMonitor(
-        (level) => {
-          socketRef.current?.send({ type: 'sound:voice', level });
-        },
-        (level) => {
-          setMicLevel(level);
-        },
-      );
-    }
-    const res = await micMonitorRef.current.start();
+    const res = await voice.enableMic();
     if (res.ok) {
       setMicOn(true);
     } else {
       setErrorMsg(res.error || 'تعذر تشغيل المايك.');
       setMicOn(false);
     }
+  };
+
+  const handleToggleDeafen = () => {
+    void soundEngine.unlock();
+    setDeafened((prev) => {
+      const next = !prev;
+      voiceRef.current?.setDeafened(next);
+      return next;
+    });
   };
 
   const handleToggleBlindPreview = () => {
@@ -478,7 +487,8 @@ export default function App() {
     if (document.pointerLockElement) {
       document.exitPointerLock?.();
     }
-    micMonitorRef.current?.stop();
+    voiceRef.current?.disableMic();
+    voiceRef.current?.leaveRoom();
     setMicOn(false);
     setMicLevel(0);
     setBlindVisionPreview(false);
@@ -508,12 +518,10 @@ export default function App() {
     setHud(DEFAULT_HUD);
   };
 
-  const inviteText = roomCode ? `تعالى العب معايا Mody zone! كود الأوضة: ${roomCode}` : '';
-
   const handleCopyCode = async () => {
     if (!roomCode) return;
     try {
-      await navigator.clipboard.writeText(inviteText);
+      await navigator.clipboard.writeText(roomCode);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -655,36 +663,15 @@ export default function App() {
                 <span aria-hidden="true">·</span>
                 <span>كمبيوتر وموبايل</span>
               </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleTestSound}
-                  className="flex items-center gap-1.5 border border-stone-700/80 bg-[#141418] px-2.5 py-1.5 text-xs text-stone-200 transition-colors hover:border-amber-500/60 hover:text-amber-100 whitespace-nowrap"
-                >
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                  <span>جرّب الصوت</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  className="flex h-7 w-7 items-center justify-center border border-stone-700/80 bg-[#141418] text-stone-300 transition-colors hover:border-stone-500 hover:text-stone-100"
-                  title={muted ? 'شغّل الصوت' : 'اكتم الصوت'}
-                >
-                  {muted ? <VolumeX className="h-3.5 w-3.5 text-red-400" /> : <Volume2 className="h-3.5 w-3.5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleFullscreen}
-                  className="flex h-7 w-7 items-center justify-center border border-stone-700/80 bg-[#141418] text-stone-300 transition-colors hover:border-amber-500/60 hover:text-amber-100"
-                  title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة بالعرض'}
-                >
-                  {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                className="flex h-7 w-7 items-center justify-center border border-stone-700/80 bg-[#141418] text-stone-300 transition-colors hover:border-amber-500/60 hover:text-amber-100"
+                title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة بالعرض'}
+              >
+                {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
             </div>
-            {audioTestMsg && (
-              <p className="mt-2 text-center text-xs text-amber-300/90">{audioTestMsg}</p>
-            )}
           </div>
         </div>
       )}
@@ -774,39 +761,47 @@ export default function App() {
               </p>
             </div>
 
-            <div className="mb-3 flex items-center justify-between gap-2 border border-stone-800/90 bg-[#141418] px-3 py-2 text-xs">
-              <span className="truncate text-stone-300">{inviteText}</span>
+            {/* Friends-only voice chat controls in Lobby */}
+            <div className="mb-4 flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleCopyCode}
-                className="shrink-0 text-amber-400 transition-colors hover:text-amber-300 whitespace-nowrap"
+                onClick={handleToggleMic}
+                className={`relative flex flex-1 items-center justify-center gap-2 overflow-hidden border py-2.5 text-xs font-medium transition-colors ${
+                  micOn
+                    ? 'border-sky-400/65 bg-sky-950/75 text-sky-100'
+                    : 'border-stone-700/80 bg-[#141418] text-stone-200 hover:border-sky-500/55'
+                }`}
               >
-                {copied ? 'تم النسخ' : 'نسخ الدعوة'}
+                {micOn && (
+                  <span
+                    className="pointer-events-none absolute inset-y-0 right-0 bg-sky-400/25 transition-transform duration-75"
+                    style={{
+                      width: '100%',
+                      transformOrigin: 'right center',
+                      transform: `scaleX(${micLevel})`,
+                    }}
+                  />
+                )}
+                {micOn ? <Mic className="relative h-4 w-4" /> : <MicOff className="relative h-4 w-4" />}
+                <span className="relative whitespace-nowrap">
+                  {micOn ? 'المايك شغال' : 'المايك مقفول'}
+                </span>
               </button>
-            </div>
 
-            <div className="mb-4 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleTestSound}
-                  className="flex items-center gap-1.5 border border-stone-700/80 bg-[#141418] px-3 py-1.5 text-xs text-stone-200 transition-colors hover:border-amber-500/60 hover:text-amber-100 whitespace-nowrap"
-                >
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                  <span>جرّب الصوت</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  className="flex h-7 items-center gap-1 border border-stone-700/80 bg-[#141418] px-2 text-xs text-stone-300 transition-colors hover:border-stone-500 hover:text-stone-100 whitespace-nowrap"
-                  title={muted ? 'شغّل الصوت' : 'اكتم الصوت'}
-                >
-                  {muted ? <VolumeX className="h-3.5 w-3.5 text-red-400" /> : <Volume2 className="h-3.5 w-3.5" />}
-                </button>
-              </div>
-              {audioTestMsg && (
-                <span className="truncate text-xs text-amber-300/90">{audioTestMsg}</span>
-              )}
+              <button
+                type="button"
+                onClick={handleToggleDeafen}
+                className={`flex flex-1 items-center justify-center gap-2 border py-2.5 text-xs font-medium transition-colors ${
+                  deafened
+                    ? 'border-red-500/65 bg-red-950/75 text-red-100'
+                    : 'border-stone-700/80 bg-[#141418] text-stone-200 hover:border-amber-500/55'
+                }`}
+              >
+                {deafened ? <HeadphoneOff className="h-4 w-4" /> : <Headphones className="h-4 w-4" />}
+                <span className="whitespace-nowrap">
+                  {deafened ? 'السماعة مقفولة' : 'السماعة شغالة'}
+                </span>
+              </button>
             </div>
 
             <div className="flex items-center gap-3">
@@ -888,31 +883,43 @@ export default function App() {
             </div>
 
             <div className="pointer-events-auto flex items-center gap-2">
-              {getModeDefinition(activeMode).micLevelDetectionEnabled && (
-                <button
-                  type="button"
-                  onClick={handleToggleMic}
-                  className={`relative flex h-9 items-center gap-1.5 overflow-hidden border px-2.5 text-xs transition-colors ${
-                    micOn
-                      ? 'border-sky-400/60 bg-sky-950/75 text-sky-100'
-                      : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-sky-500/50'
-                  }`}
-                  title="كشف مستوى صوت المايك لإظهار موجات الكلام فقط"
-                >
-                  {micOn && (
-                    <span
-                      className="pointer-events-none absolute inset-y-0 right-0 bg-sky-400/25 transition-transform duration-75"
-                      style={{
-                        width: '100%',
-                        transformOrigin: 'right center',
-                        transform: `scaleX(${micLevel})`,
-                      }}
-                    />
-                  )}
-                  {micOn ? <Mic className="relative h-3.5 w-3.5" /> : <MicOff className="relative h-3.5 w-3.5" />}
-                  <span className="relative hidden sm:inline whitespace-nowrap">مايك</span>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleToggleMic}
+                className={`relative flex h-9 items-center gap-1.5 overflow-hidden border px-2.5 text-xs transition-colors ${
+                  micOn
+                    ? 'border-sky-400/60 bg-sky-950/75 text-sky-100'
+                    : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-sky-500/50'
+                }`}
+                title="تشغيل/كتم المايك للشات الصوتي مع الصحاب"
+              >
+                {micOn && (
+                  <span
+                    className="pointer-events-none absolute inset-y-0 right-0 bg-sky-400/25 transition-transform duration-75"
+                    style={{
+                      width: '100%',
+                      transformOrigin: 'right center',
+                      transform: `scaleX(${micLevel})`,
+                    }}
+                  />
+                )}
+                {micOn ? <Mic className="relative h-3.5 w-3.5" /> : <MicOff className="relative h-3.5 w-3.5" />}
+                <span className="relative hidden sm:inline whitespace-nowrap">مايك</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleDeafen}
+                className={`flex h-9 items-center gap-1.5 border px-2.5 text-xs transition-colors ${
+                  deafened
+                    ? 'border-red-500/65 bg-red-950/75 text-red-100'
+                    : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-amber-500/55'
+                }`}
+                title={deafened ? 'شغّل سماع صوت الصحاب' : 'اكتم صوت الصحاب بس'}
+              >
+                {deafened ? <HeadphoneOff className="h-3.5 w-3.5" /> : <Headphones className="h-3.5 w-3.5" />}
+                <span className="hidden sm:inline whitespace-nowrap">سماعة</span>
+              </button>
 
               {getModeDefinition(activeMode).blindVisionEnabled && (
                 <button
@@ -929,39 +936,6 @@ export default function App() {
                   <span className="hidden sm:inline whitespace-nowrap">رؤية أعمى</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                onClick={handleTestSound}
-                className="flex h-9 items-center gap-1.5 border border-stone-700/70 bg-[#0b0c0e]/80 px-2.5 text-xs text-stone-200 transition-colors hover:border-amber-500/60"
-                title="جرّب الصوت ثلاثي الأبعاد"
-              >
-                <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                <span className="hidden md:inline whitespace-nowrap">جرّب الصوت</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                className={`flex h-9 items-center justify-center border px-2.5 text-xs transition-colors ${
-                  muted
-                    ? 'border-red-500/55 bg-red-950/70 text-red-200'
-                    : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-amber-500/60'
-                }`}
-                title={muted ? 'شغّل الصوت' : 'اكتم الصوت'}
-              >
-                {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyCode}
-                className="flex h-9 items-center gap-1.5 border border-stone-700/70 bg-[#0b0c0e]/80 px-2.5 text-xs text-stone-200 transition-colors hover:border-amber-500/60"
-                title="نسخ رسالة الدعوة وكود الأوضة"
-              >
-                {copied ? <Check className="h-3.5 w-3.5 text-amber-400" /> : <Copy className="h-3.5 w-3.5" />}
-                <span className="hidden sm:inline whitespace-nowrap">{copied ? 'تم النسخ' : 'دعوة'}</span>
-              </button>
 
               {!isTouchDevice && (
                 <button
@@ -1087,9 +1061,9 @@ export default function App() {
             </div>
           )}
 
-          {audioTestMsg && (
+          {toastMsg && (
             <div className="pointer-events-none fixed left-1/2 top-24 z-30 -translate-x-1/2 border border-amber-600/60 bg-[#14100a]/90 px-4 py-2 text-xs text-amber-200">
-              {audioTestMsg}
+              {toastMsg}
             </div>
           )}
 
