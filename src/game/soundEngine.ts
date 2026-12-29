@@ -15,7 +15,14 @@ export const SOUND_FILES = {
   flashlight_off: '/sounds/flashlight_off.mp3',
   drop: '/sounds/drop.mp3',
   shatter: '/sounds/shatter.mp3',
+  heartbeat: '/sounds/heartbeat.mp3',
 } as const;
+
+// Measured onset offsets (seconds) for individual boot steps inside the
+// 21.5s walking recording `public/sounds/step_wood.mp3`.
+const WOOD_STEP_OFFSETS = [
+  0.24, 1.0, 1.84, 2.56, 3.28, 4.04, 4.72, 5.44, 6.88, 7.6, 8.32, 10.56, 11.28, 13.4, 14.12,
+] as const;
 
 export type SoundKey = keyof typeof SOUND_FILES;
 
@@ -33,6 +40,12 @@ class SoundEngine {
   private ambienceGain: GainNode | null = null;
   private ambienceSource: AudioBufferSourceNode | null = null;
   private ambienceUsesSample = false;
+
+  private heartbeatGain: GainNode | null = null;
+  private heartbeatSource: AudioBufferSourceNode | null = null;
+  private heartbeatWanted = false;
+  private heartbeatIntensity = 0.55;
+  private lastWoodStepIdx = -1;
 
   private buffers = new Map<SoundKey, AudioBuffer>();
   private missing = new Set<SoundKey>();
@@ -177,6 +190,8 @@ class SoundEngine {
       this.missing.delete(key);
       if (key === 'ambience') {
         this.switchToSampleAmbience(decoded);
+      } else if (key === 'heartbeat' && this.heartbeatWanted) {
+        this.applyHeartbeatState();
       }
     } catch {
       this.missing.add(key);
@@ -226,6 +241,99 @@ class SoundEngine {
     };
     window.setTimeout(dest.cleanup, Math.min(8000, Math.max(200, durMs)));
     return true;
+  }
+
+  private playBufferSlice(
+    key: SoundKey,
+    dest: { input: AudioNode; cleanup: () => void },
+    volume: number,
+    playbackRate: number,
+    offsetSec: number,
+    durationSec: number,
+  ): boolean {
+    const ctx = this.ctx;
+    const buffer = this.buffers.get(key);
+    if (!ctx || !buffer || ctx.state !== 'running') return false;
+
+    const safeOffset = Math.max(0, Math.min(buffer.duration - 0.1, offsetSec));
+    const safeDur = Math.max(0.12, Math.min(buffer.duration - safeOffset, durationSec));
+    const now = ctx.currentTime;
+    const playDur = safeDur / Math.max(0.5, Math.min(2.0, playbackRate));
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = Math.max(0.5, Math.min(2.0, playbackRate));
+
+    const gain = ctx.createGain();
+    const peak = Math.max(0, Math.min(1.5, volume));
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.015);
+    gain.gain.setValueAtTime(peak, now + Math.max(0.02, playDur - 0.06));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + playDur);
+
+    src.connect(gain);
+    gain.connect(dest.input);
+    src.start(now, safeOffset, safeDur);
+
+    src.onended = () => {
+      try {
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+    window.setTimeout(dest.cleanup, Math.max(220, playDur * 1000 + 100));
+    return true;
+  }
+
+  private applyHeartbeatState(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+    const buffer = this.buffers.get('heartbeat');
+
+    if (this.heartbeatWanted && buffer) {
+      if (!this.heartbeatSource || !this.heartbeatGain) {
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.loop = true;
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, now);
+        src.connect(gain);
+        gain.connect(this.masterGain);
+        src.start(now);
+
+        this.heartbeatSource = src;
+        this.heartbeatGain = gain;
+      }
+      const target = Math.max(0.05, Math.min(0.85, this.heartbeatIntensity));
+      this.heartbeatGain.gain.cancelScheduledValues(now);
+      this.heartbeatGain.gain.setTargetAtTime(target, now, 0.35);
+    } else if (this.heartbeatGain && this.heartbeatSource) {
+      const oldGain = this.heartbeatGain;
+      const oldSrc = this.heartbeatSource;
+      this.heartbeatGain = null;
+      this.heartbeatSource = null;
+      oldGain.gain.cancelScheduledValues(now);
+      oldGain.gain.setTargetAtTime(0, now, 0.25);
+      window.setTimeout(() => {
+        try {
+          oldSrc.stop();
+          oldSrc.disconnect();
+          oldGain.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 1200);
+    }
+  }
+
+  setHeartbeat(active: boolean, intensity = 0.55): void {
+    this.heartbeatWanted = active;
+    this.heartbeatIntensity = intensity;
+    this.applyHeartbeatState();
   }
 
   async unlock(): Promise<boolean> {
@@ -368,7 +476,19 @@ class SoundEngine {
       surface === 'tile' ? 'step_tile' : surface === 'stone' ? 'step_stone' : 'step_wood';
     const sampleRate = sprint ? 1.06 + Math.random() * 0.1 : 0.9 + Math.random() * 0.14;
     const sampleVol = (sprint ? 0.85 : 0.48) * (isLocal ? 0.78 : 1.0);
-    if (this.playBuffer(key, dest, sampleVol, sampleRate)) return;
+    const woodBuf = this.buffers.get('step_wood');
+    if (key === 'step_wood' && woodBuf && woodBuf.duration > 2.5) {
+      let idx = Math.floor(Math.random() * WOOD_STEP_OFFSETS.length);
+      if (idx === this.lastWoodStepIdx) {
+        idx = (idx + 1) % WOOD_STEP_OFFSETS.length;
+      }
+      this.lastWoodStepIdx = idx;
+      if (this.playBufferSlice(key, dest, sampleVol, sampleRate, WOOD_STEP_OFFSETS[idx], 0.44)) {
+        return;
+      }
+    } else if (this.playBuffer(key, dest, sampleVol, sampleRate)) {
+      return;
+    }
 
     const now = ctx.currentTime;
     const vol = (sprint ? 0.34 : 0.16) * (isLocal ? 0.85 : 1.0);

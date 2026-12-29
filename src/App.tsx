@@ -217,6 +217,16 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    soundEngine.setHeartbeat(screen === 'exploring' && hud.hiding, 0.52);
+  }, [screen, hud.hiding]);
+
+  useEffect(() => {
+    return () => {
+      soundEngine.setHeartbeat(false);
+    };
+  }, []);
+
   const applyRoomSnapshot = useCallback((snapshot: RoomSnapshot, nextSelfId?: string) => {
     if (nextSelfId) {
       setSelfId(nextSelfId);
