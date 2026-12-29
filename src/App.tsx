@@ -325,68 +325,102 @@ export default function App() {
       setSelfId(nextSelfId);
       syncRef.current.selfId = nextSelfId;
     }
-    syncRef.current.phase = snapshot.phase;
-    syncRef.current.mapId = snapshot.mapId;
-    syncRef.current.activeMode = snapshot.activeMode;
-    syncRef.current.toolsEnabled = snapshot.toolsEnabled;
-    syncRef.current.monsterEnabled = snapshot.monsterEnabled;
-    syncRef.current.monster = snapshot.monster;
+    const safePhase: ScreenMode =
+      snapshot.phase === 'lobby' || snapshot.phase === 'exploring' || snapshot.phase === 'ended'
+        ? snapshot.phase
+        : 'lobby';
+    const safeMapId: MapId =
+      snapshot.mapId === 'house' ||
+      snapshot.mapId === 'hospital' ||
+      snapshot.mapId === 'school' ||
+      snapshot.mapId === 'forest'
+        ? snapshot.mapId
+        : 'house';
+    const safeModeSelection: GameModeSelection = snapshot.modeSelection ?? 'classic';
+    const safeActiveMode: GameModeId = snapshot.activeMode ?? 'classic';
+    const safePlayers = Array.isArray(snapshot.players) ? snapshot.players : [];
+    const safeDoors = snapshot.doors && typeof snapshot.doors === 'object' ? { ...snapshot.doors } : {};
+    const safeWardrobes =
+      snapshot.wardrobesOccupied && typeof snapshot.wardrobesOccupied === 'object'
+        ? { ...snapshot.wardrobesOccupied }
+        : {};
+    const safeBrokenProps = Array.isArray(snapshot.brokenProps) ? [...snapshot.brokenProps] : [];
+    const safeBananas = Array.isArray(snapshot.bananas) ? [...snapshot.bananas] : [];
+    const safeKeys = Array.isArray(snapshot.keys) ? [...snapshot.keys] : [];
+    const safeGenerators = Array.isArray(snapshot.generators) ? [...snapshot.generators] : [];
+    const safeToolPickups = Array.isArray(snapshot.toolPickups) ? [...snapshot.toolPickups] : [];
+    const safePuzzles = Array.isArray(snapshot.puzzles) ? [...snapshot.puzzles] : [];
+    const safeToolsEnabled = snapshot.toolsEnabled ?? true;
+    const safeMonsterEnabled = snapshot.monsterEnabled ?? true;
+    const safeMonster = snapshot.monster ?? null;
+    const safeBlackout = Boolean(snapshot.blackout);
+    const safeExitUnlocked = Boolean(snapshot.exitUnlocked);
+    const safeSeekerId = snapshot.seekerId ?? null;
+    const safeHideSeekPhase = snapshot.hideSeekPhase ?? null;
+    const safeEndSummary = snapshot.endSummary ?? null;
+
+    syncRef.current.phase = safePhase;
+    syncRef.current.mapId = safeMapId;
+    syncRef.current.activeMode = safeActiveMode;
+    syncRef.current.toolsEnabled = safeToolsEnabled;
+    syncRef.current.monsterEnabled = safeMonsterEnabled;
+    syncRef.current.monster = safeMonster;
     syncRef.current.monsterScareUntil = 0;
-    syncRef.current.blackout = snapshot.blackout;
-    syncRef.current.players = snapshot.players;
-    syncRef.current.doors = { ...snapshot.doors };
-    syncRef.current.wardrobesOccupied = { ...snapshot.wardrobesOccupied };
-    syncRef.current.brokenProps = [...snapshot.brokenProps];
-    syncRef.current.bananas = [...snapshot.bananas];
-    syncRef.current.keys = [...snapshot.keys];
-    syncRef.current.generators = [...snapshot.generators];
-    syncRef.current.toolPickups = [...snapshot.toolPickups];
-    syncRef.current.puzzles = [...snapshot.puzzles];
-    syncRef.current.exitUnlocked = snapshot.exitUnlocked;
-    syncRef.current.seekerId = snapshot.seekerId;
+    syncRef.current.blackout = safeBlackout;
+    syncRef.current.players = safePlayers;
+    syncRef.current.doors = safeDoors;
+    syncRef.current.wardrobesOccupied = safeWardrobes;
+    syncRef.current.brokenProps = safeBrokenProps;
+    syncRef.current.bananas = safeBananas;
+    syncRef.current.keys = safeKeys;
+    syncRef.current.generators = safeGenerators;
+    syncRef.current.toolPickups = safeToolPickups;
+    syncRef.current.puzzles = safePuzzles;
+    syncRef.current.exitUnlocked = safeExitUnlocked;
+    syncRef.current.seekerId = safeSeekerId;
     syncRef.current.snapshotBuffer = [];
     syncRef.current.pendingSoundWaves = [];
     syncRef.current.pendingShardBursts = [];
     syncRef.current.pendingSlipSpin = false;
     const activeId = nextSelfId ?? syncRef.current.selfId;
     if (activeId) {
-      const me = snapshot.players.find((p) => p.id === activeId) ?? null;
+      const me = safePlayers.find((p) => p.id === activeId) ?? null;
       syncRef.current.latestServerSelf = me;
       syncRef.current.latestServerSelfVersion += 1;
-      if (me) {
+      if (me && (me.tool === 'alarm' || me.tool === 'pan' || me.tool === 'water_gun')) {
         setSelectedTool(me.tool);
       }
     }
 
-    setMapId(snapshot.mapId);
-    setToolsEnabled(snapshot.toolsEnabled);
-    setMonsterEnabled(snapshot.monsterEnabled);
-    setBlackout(snapshot.blackout);
-    setKeysCollected(snapshot.keysCollected);
-    setKeysRequired(snapshot.keysRequired);
-    setGeneratorsOn(snapshot.generatorsOn);
-    setGeneratorsRequired(snapshot.generatorsRequired);
-    setExitUnlocked(snapshot.exitUnlocked);
-    setPuzzles(snapshot.puzzles);
-    setSeekerId(snapshot.seekerId);
-    setHideSeekPhase(snapshot.hideSeekPhase);
-    setEndSummary(snapshot.endSummary);
+    setMapId(safeMapId);
+    setToolsEnabled(safeToolsEnabled);
+    setMonsterEnabled(safeMonsterEnabled);
+    setBlackout(safeBlackout);
+    setKeysCollected(typeof snapshot.keysCollected === 'number' ? snapshot.keysCollected : 0);
+    setKeysRequired(typeof snapshot.keysRequired === 'number' ? snapshot.keysRequired : 0);
+    setGeneratorsOn(typeof snapshot.generatorsOn === 'number' ? snapshot.generatorsOn : 0);
+    setGeneratorsRequired(typeof snapshot.generatorsRequired === 'number' ? snapshot.generatorsRequired : 0);
+    setExitUnlocked(safeExitUnlocked);
+    setPuzzles(safePuzzles);
+    setSeekerId(safeSeekerId);
+    setHideSeekPhase(safeHideSeekPhase);
+    setEndSummary(safeEndSummary);
 
-    setModeSelection(snapshot.modeSelection);
-    setActiveMode(snapshot.activeMode);
-    if (!getModeDefinition(snapshot.activeMode).blindVisionEnabled) {
+    setModeSelection(safeModeSelection);
+    setActiveMode(safeActiveMode);
+    if (!getModeDefinition(safeActiveMode).blindVisionEnabled) {
       setBlindVisionPreview(false);
       syncRef.current.blindVisionPreview = false;
     }
-    if (snapshot.phase !== 'exploring') {
+    if (safePhase !== 'exploring') {
       setOpenNote(null);
       setOpenPuzzleId(null);
       setEmoteTrayOpen(false);
     }
-    setRoomCode(snapshot.code);
-    setHostId(snapshot.hostId);
-    setPlayers(snapshot.players);
-    setScreen(snapshot.phase);
+    setRoomCode(snapshot.code ?? '');
+    setHostId(snapshot.hostId ?? '');
+    setPlayers(safePlayers);
+    setScreen(safePhase);
   }, []);
 
   useEffect(() => {
@@ -417,8 +451,9 @@ export default function App() {
           }
           setCreatingRoom(false);
           setErrorMsg(null);
-          const myPlayer = msg.snapshot.players.find((p) => p.id === msg.selfId);
-          if (myPlayer) {
+          const snapPlayers = Array.isArray(msg.snapshot?.players) ? msg.snapshot.players : [];
+          const myPlayer = snapPlayers.find((p) => p.id === msg.selfId);
+          if (myPlayer && msg.snapshot?.code) {
             socketRef.current?.setActiveSession(msg.snapshot.code, myPlayer.name);
             setPlayerName((prev) => prev || myPlayer.name);
           }
@@ -432,18 +467,28 @@ export default function App() {
               setToastMsg(null);
             }, 2200);
           }
-          voiceRef.current?.setSelfId(msg.selfId);
-          voiceRef.current?.syncPeers(msg.snapshot.players);
-          voiceRef.current?.updateProximity(msg.snapshot.players, msg.snapshot.phase === 'lobby');
+          try {
+            voiceRef.current?.setSelfId(msg.selfId);
+            voiceRef.current?.syncPeers(snapPlayers);
+            voiceRef.current?.updateProximity(snapPlayers, msg.snapshot?.phase === 'lobby');
+          } catch {
+            // Never block entering the room if WebRTC init fails on a device
+          }
           applyRoomSnapshot(msg.snapshot, msg.selfId);
           break;
         }
 
-        case 'room:state':
-          voiceRef.current?.syncPeers(msg.snapshot.players);
-          voiceRef.current?.updateProximity(msg.snapshot.players, msg.snapshot.phase === 'lobby');
+        case 'room:state': {
+          const snapPlayers = Array.isArray(msg.snapshot?.players) ? msg.snapshot.players : [];
+          try {
+            voiceRef.current?.syncPeers(snapPlayers);
+            voiceRef.current?.updateProximity(snapPlayers, msg.snapshot?.phase === 'lobby');
+          } catch {
+            // Never block room state updates on voice errors
+          }
           applyRoomSnapshot(msg.snapshot);
           break;
+        }
 
         case 'room:modeUpdated':
           setModeSelection(msg.modeSelection);

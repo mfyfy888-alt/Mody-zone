@@ -158,11 +158,18 @@ export class GameSocket {
 
     ws.onmessage = (event) => {
       if (this.ws !== ws) return;
+      let msg: ServerMessage;
       try {
-        const msg = JSON.parse(String(event.data)) as ServerMessage;
-        this.onMessage(msg);
+        msg = JSON.parse(String(event.data)) as ServerMessage;
       } catch {
-        // Ignore malformed messages
+        // Ignore malformed JSON messages
+        return;
+      }
+      try {
+        this.onMessage(msg);
+      } catch (err) {
+        console.error('Failed to handle server message:', msg?.type, err);
+        this.onError?.('حصل خطأ أثناء الدخول للأوضة، جرّب تاني.');
       }
     };
 
