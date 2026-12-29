@@ -26,7 +26,7 @@ import {
 } from './game/HorrorViewport';
 import { GameSocket, type ConnectionState } from './game/network';
 import { soundEngine } from './game/soundEngine';
-import { VoiceChatManager } from './game/voiceChat';
+import { VoiceChatManager, type VoicePeerState } from './game/voiceChat';
 import { DOORS, WARDROBES } from './shared/houseMap';
 import {
   MODE_SELECTION_OPTIONS,
@@ -77,6 +77,7 @@ export default function App() {
   const [micOn, setMicOn] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [deafened, setDeafened] = useState(false);
+  const [peerVoiceStates, setPeerVoiceStates] = useState<Record<string, VoicePeerState>>({});
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const [isTouchDevice, setIsTouchDevice] = useState(false);
@@ -344,6 +345,7 @@ export default function App() {
       (rtcMsg) => socket.send(rtcMsg),
       (level) => setMicLevel(level),
       (level) => socket.send({ type: 'sound:voice', level }),
+      (states) => setPeerVoiceStates(states),
     );
     voiceRef.current = voice;
 
@@ -491,6 +493,7 @@ export default function App() {
     voiceRef.current?.leaveRoom();
     setMicOn(false);
     setMicLevel(0);
+    setPeerVoiceStates({});
     setBlindVisionPreview(false);
     socketRef.current?.leaveRoom();
     syncRef.current = {
@@ -708,26 +711,45 @@ export default function App() {
             </div>
 
             <ul className="mb-5 space-y-2.5">
-              {players.map((p) => (
-                <li
-                  key={p.id}
-                  className="flex items-center justify-between border-b border-stone-800/70 pb-2 text-sm"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span
-                      className="inline-block h-3 w-3 shrink-0"
-                      style={{ backgroundColor: p.color }}
-                    />
-                    <span className="font-medium text-stone-100">{p.name}</span>
-                    {p.id === selfId && (
-                      <span className="text-xs text-stone-500">(أنت)</span>
-                    )}
-                  </div>
-                  {p.id === hostId && (
-                    <span className="text-xs text-amber-400/90">صاحب الأوضة</span>
-                  )}
-                </li>
-              ))}
+              {players.map((p) => {
+                const vState = p.id !== selfId ? peerVoiceStates[p.id] : undefined;
+                return (
+                  <li
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 border-b border-stone-800/70 pb-2 text-sm"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className="inline-block h-3 w-3 shrink-0"
+                        style={{ backgroundColor: p.color }}
+                      />
+                      <span className="font-medium text-stone-100">{p.name}</span>
+                      {p.id === selfId && (
+                        <span className="text-xs text-stone-500">(أنت)</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {vState && (
+                        <span
+                          className={`font-mono-code text-[11px] ${
+                            vState === 'connected'
+                              ? 'text-emerald-400'
+                              : vState === 'failed'
+                                ? 'text-red-400'
+                                : 'text-amber-300'
+                          }`}
+                          dir="ltr"
+                        >
+                          {vState}
+                        </span>
+                      )}
+                      {p.id === hostId && (
+                        <span className="text-xs text-amber-400/90">صاحب الأوضة</span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
 
             {/* Game Mode Selector */}
@@ -880,6 +902,24 @@ export default function App() {
                   </span>
                 </>
               )}
+              {Object.entries(peerVoiceStates).map(([pid, vState]) => {
+                const peerName = players.find((p) => p.id === pid)?.name || 'لاعب';
+                return (
+                  <span
+                    key={pid}
+                    className={`font-mono-code text-[11px] whitespace-nowrap ${
+                      vState === 'connected'
+                        ? 'text-emerald-400'
+                        : vState === 'failed'
+                          ? 'text-red-400'
+                          : 'text-amber-300'
+                    }`}
+                    dir="ltr"
+                  >
+                    · {peerName}: {vState}
+                  </span>
+                );
+              })}
             </div>
 
             <div className="pointer-events-auto flex items-center gap-2">

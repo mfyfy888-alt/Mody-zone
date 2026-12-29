@@ -454,6 +454,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'rtc:offer': {
+      if (typeof msg.targetId !== 'string' || !msg.sdp || typeof msg.sdp !== 'object') return;
       const target = room.players.get(msg.targetId);
       if (target && target.id !== player.id) {
         sendJson(target.ws, { type: 'rtc:offer', fromId: player.id, sdp: msg.sdp });
@@ -462,6 +463,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'rtc:answer': {
+      if (typeof msg.targetId !== 'string' || !msg.sdp || typeof msg.sdp !== 'object') return;
       const target = room.players.get(msg.targetId);
       if (target && target.id !== player.id) {
         sendJson(target.ws, { type: 'rtc:answer', fromId: player.id, sdp: msg.sdp });
@@ -470,6 +472,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'rtc:ice': {
+      if (typeof msg.targetId !== 'string' || !msg.candidate || typeof msg.candidate !== 'object') return;
       const target = room.players.get(msg.targetId);
       if (target && target.id !== player.id) {
         sendJson(target.ws, { type: 'rtc:ice', fromId: player.id, candidate: msg.candidate });
@@ -663,6 +666,28 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, rooms: rooms.size, runtime: 'node-dev' });
+  });
+
+  app.get('/api/ice', (_req, res) => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ];
+    let hasTurn = false;
+    if (process.env.TURN_URLS && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+      const urls = process.env.TURN_URLS.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (urls.length > 0) {
+        iceServers.push({
+          urls,
+          username: process.env.TURN_USERNAME,
+          credential: process.env.TURN_CREDENTIAL,
+        });
+        hasTurn = true;
+      }
+    }
+    res.json({ iceServers, hasTurn });
   });
 
   app.post('/api/rooms', (_req, res) => {

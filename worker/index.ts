@@ -33,14 +33,83 @@ import {
 export interface Env {
   ASSETS: Fetcher;
   GAME_ROOM: DurableObjectNamespace<GameRoom>;
+  TURN_URLS?: string;
+  TURN_USERNAME?: string;
+  TURN_CREDENTIAL?: string;
+  CF_TURN_KEY_ID?: string;
+  CF_TURN_API_TOKEN?: string;
 }
 
 const TICK_RATE = 30;
 const TICK_DT = 1 / TICK_RATE;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_REGEX = /^[A-Z0-9]{4,6}$/;
-const MAX_MESSAGE_BYTES = 8192;
+const MAX_MESSAGE_BYTES = 32768;
 const RESERVE_TTL_MS = 60_000;
+
+interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+const DEFAULT_STUN_SERVERS: IceServerConfig[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
+
+async function buildIceServers(env: Env): Promise<{ iceServers: IceServerConfig[]; hasTurn: boolean }> {
+  const iceServers: IceServerConfig[] = [...DEFAULT_STUN_SERVERS];
+  let hasTurn = false;
+
+  // Option 1: Cloudflare Calls / Realtime short-lived TURN credentials (kept strictly server-side)
+  if (env.CF_TURN_KEY_ID && env.CF_TURN_API_TOKEN) {
+    try {
+      const resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.CF_TURN_KEY_ID)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${env.CF_TURN_API_TOKEN}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 86400 }),
+        },
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as { iceServers?: IceServerConfig | IceServerConfig[] };
+        const list = Array.isArray(data.iceServers)
+          ? data.iceServers
+          : data.iceServers
+            ? [data.iceServers]
+            : [];
+        if (list.length > 0) {
+          iceServers.push(...list);
+          hasTurn = true;
+        }
+      }
+    } catch {
+      // Fall through cleanly to static TURN or STUN
+    }
+  }
+
+  // Option 2: Static TURN credentials via Worker secrets (comma-separated TURN_URLS)
+  if (!hasTurn && env.TURN_URLS && env.TURN_USERNAME && env.TURN_CREDENTIAL) {
+    const urls = env.TURN_URLS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      iceServers.push({
+        urls,
+        username: env.TURN_USERNAME,
+        credential: env.TURN_CREDENTIAL,
+      });
+      hasTurn = true;
+    }
+  }
+
+  return { iceServers, hasTurn };
+}
 
 interface ServerPlayer {
   id: string;
@@ -617,6 +686,7 @@ export class GameRoom extends DurableObject<Env> {
       }
 
       case 'rtc:offer': {
+        if (typeof msg.targetId !== 'string' || !msg.sdp || typeof msg.sdp !== 'object') return;
         const target = room.players.get(msg.targetId);
         if (target && target.id !== player.id) {
           this.sendJson(target.ws, { type: 'rtc:offer', fromId: player.id, sdp: msg.sdp });
@@ -625,6 +695,7 @@ export class GameRoom extends DurableObject<Env> {
       }
 
       case 'rtc:answer': {
+        if (typeof msg.targetId !== 'string' || !msg.sdp || typeof msg.sdp !== 'object') return;
         const target = room.players.get(msg.targetId);
         if (target && target.id !== player.id) {
           this.sendJson(target.ws, { type: 'rtc:answer', fromId: player.id, sdp: msg.sdp });
@@ -633,6 +704,7 @@ export class GameRoom extends DurableObject<Env> {
       }
 
       case 'rtc:ice': {
+        if (typeof msg.targetId !== 'string' || !msg.candidate || typeof msg.candidate !== 'object') return;
         const target = room.players.get(msg.targetId);
         if (target && target.id !== player.id) {
           this.sendJson(target.ws, { type: 'rtc:ice', fromId: player.id, candidate: msg.candidate });
@@ -862,6 +934,12 @@ export default {
     // Health endpoint
     if (url.pathname === '/api/health') {
       return jsonResponse({ ok: true, runtime: 'cloudflare-workers' });
+    }
+
+    // ICE servers (STUN + optional TURN credentials kept strictly server-side)
+    if (url.pathname === '/api/ice' && request.method === 'GET') {
+      const result = await buildIceServers(env);
+      return jsonResponse(result);
     }
 
     // Allocate a guaranteed-unique room code backed by its own Durable Object
