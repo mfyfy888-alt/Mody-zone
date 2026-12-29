@@ -20,7 +20,7 @@ export interface WorldExtras {
   puzzleMeshes: Map<string, { group: THREE.Group; mat: THREE.MeshStandardMaterial }>;
   partMeshes: Map<string, { puzzleId: string; partId: string; mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial }>;
   noteMeshes: Map<string, THREE.Object3D>;
-  mirrors: Array<{ def: MirrorDef; frame: THREE.Group }>;
+  mirrors: Array<{ def: MirrorDef; frame: THREE.Group; refl?: THREE.Object3D }>;
   bananaGroup: THREE.Group;
   bananaMeshes: Map<string, THREE.Object3D>;
   addBananaMesh: (id: string, x: number, z: number) => void;
@@ -387,7 +387,7 @@ function buildWorldExtras(
   }
 
   // 2. Real reflective mirrors (Reflector on capable GPUs, metallic fallback on software WebGL)
-  const mirrors: Array<{ def: MirrorDef; frame: THREE.Group }> = [];
+  const mirrors: Array<{ def: MirrorDef; frame: THREE.Group; refl?: THREE.Object3D }> = [];
   for (const mdef of map.mirrors) {
     const frame = new THREE.Group();
     frame.position.set(mdef.x, mdef.y, mdef.z);
@@ -401,6 +401,7 @@ function buildWorldExtras(
     frame.add(border);
 
     const mirrorGeo = trackGeo(new THREE.PlaneGeometry(mdef.width, mdef.height));
+    let reflObj: THREE.Object3D | undefined;
     if (!isSoftwareGl) {
       try {
         const refl = new Reflector(mirrorGeo, {
@@ -411,6 +412,7 @@ function buildWorldExtras(
         });
         refl.position.z = 0.015;
         frame.add(refl);
+        reflObj = refl;
       } catch {
         const fallback = new THREE.Mesh(
           mirrorGeo,
@@ -429,7 +431,7 @@ function buildWorldExtras(
     }
 
     group.add(frame);
-    mirrors.push({ def: mdef, frame });
+    mirrors.push({ def: mdef, frame, refl: reflObj });
   }
 
   // 3. Breakable props (vases, bottles, lamps, mugs, flasks)

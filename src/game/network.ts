@@ -43,18 +43,22 @@ export class GameSocket {
   private ws: WebSocket | null = null;
   private onMessage: (msg: ServerMessage) => void;
   private onStatus: (status: ConnectionState) => void;
+  private onError?: (reason: string) => void;
   private reconnectTimer: number | null = null;
   private closedManually = false;
   private activeSession: RoomSession | null = null;
   private pendingRejoin = false;
   private pendingRoomAction: ClientMessage | null = null;
+  private connectingSince = 0;
 
   constructor(
     onMessage: (msg: ServerMessage) => void,
     onStatus: (status: ConnectionState) => void,
+    onError?: (reason: string) => void,
   ) {
     this.onMessage = onMessage;
     this.onStatus = onStatus;
+    this.onError = onError;
   }
 
   getActiveSession(): RoomSession | null {
@@ -72,13 +76,25 @@ export class GameSocket {
     saveSession(null);
   }
 
-  connect(): void {
+  connect(force = false): void {
     this.closedManually = false;
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN && !force) {
+        return;
+      }
+      if (this.ws.readyState === WebSocket.CONNECTING) {
+        const stalled = Date.now() - this.connectingSince > 3500;
+        if (!force && !stalled) {
+          return;
+        }
+      }
+      const old = this.ws;
+      this.ws = null;
+      try {
+        old.close();
+      } catch {
+        // ignore close error
+      }
     }
 
     if (this.reconnectTimer !== null) {
@@ -97,11 +113,22 @@ export class GameSocket {
 
     this.onStatus('connecting');
     const url = getWebSocketUrl();
-    const ws = new WebSocket(url);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.connectingSince = 0;
+      this.onStatus('disconnected');
+      this.onError?.('تعذر فتح اتصال مباشر بالسيرفر على هذا المتصفح.');
+      this.reconnectTimer = window.setTimeout(() => this.connect(), 1500);
+      return;
+    }
     this.ws = ws;
+    this.connectingSince = Date.now();
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      this.connectingSince = 0;
       this.onStatus('connected');
 
       // Prefer explicit user tap action (create/join) over auto-rejoin
@@ -109,7 +136,11 @@ export class GameSocket {
         const msg = this.pendingRoomAction;
         this.pendingRoomAction = null;
         this.pendingRejoin = false;
-        ws.send(JSON.stringify(msg));
+        try {
+          ws.send(JSON.stringify(msg));
+        } catch {
+          this.pendingRoomAction = msg;
+        }
         return;
       }
 
@@ -117,7 +148,11 @@ export class GameSocket {
       if (this.pendingRejoin && this.activeSession && this.activeSession.code) {
         const { code, name } = this.activeSession;
         this.pendingRejoin = false;
-        ws.send(JSON.stringify({ type: 'room:join', code, name }));
+        try {
+          ws.send(JSON.stringify({ type: 'room:join', code, name }));
+        } catch {
+          // ignore send error on closing socket
+        }
       }
     };
 
@@ -134,6 +169,7 @@ export class GameSocket {
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.connectingSince = 0;
       this.onStatus('disconnected');
       if (!this.closedManually) {
         if (this.activeSession && this.activeSession.code) {
@@ -155,11 +191,20 @@ export class GameSocket {
     const msg: ClientMessage = { type: 'room:create', name: clean, tool };
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.pendingRoomAction = null;
-      this.ws.send(JSON.stringify(msg));
-    } else {
-      this.pendingRoomAction = msg;
-      this.connect();
+      try {
+        this.ws.send(JSON.stringify(msg));
+        return;
+      } catch {
+        // Fall through to reconnect & queue
+      }
     }
+    this.pendingRoomAction = msg;
+    const forceReset = Boolean(
+      this.ws &&
+        this.ws.readyState === WebSocket.CONNECTING &&
+        Date.now() - this.connectingSince > 2500,
+    );
+    this.connect(forceReset);
   }
 
   joinRoom(rawCode: string, name: string, tool?: DefenseToolId): void {
@@ -170,11 +215,20 @@ export class GameSocket {
     const msg: ClientMessage = { type: 'room:join', code, name: clean, tool };
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.pendingRoomAction = null;
-      this.ws.send(JSON.stringify(msg));
-    } else {
-      this.pendingRoomAction = msg;
-      this.connect();
+      try {
+        this.ws.send(JSON.stringify(msg));
+        return;
+      } catch {
+        // Fall through to reconnect & queue
+      }
     }
+    this.pendingRoomAction = msg;
+    const forceReset = Boolean(
+      this.ws &&
+        this.ws.readyState === WebSocket.CONNECTING &&
+        Date.now() - this.connectingSince > 2500,
+    );
+    this.connect(forceReset);
   }
 
   leaveRoom(): void {
@@ -185,12 +239,17 @@ export class GameSocket {
 
   send(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
+      try {
+        this.ws.send(JSON.stringify(msg));
+      } catch {
+        // Ignore send errors on closing socket
+      }
     }
   }
 
   disconnect(): void {
     this.closedManually = true;
+    this.connectingSince = 0;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -198,7 +257,11 @@ export class GameSocket {
     if (this.ws) {
       const old = this.ws;
       this.ws = null;
-      old.close();
+      try {
+        old.close();
+      } catch {
+        // ignore close error
+      }
     }
   }
 }

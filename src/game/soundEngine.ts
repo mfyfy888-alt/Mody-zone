@@ -383,10 +383,9 @@ class SoundEngine {
   }
 
   async unlock(): Promise<boolean> {
-    const ctx = this.ensureContext();
-    if (!ctx) return false;
-
     try {
+      const ctx = this.ensureContext();
+      if (!ctx) return false;
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }

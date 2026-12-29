@@ -147,6 +147,8 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const mirrorTimerRef = useRef<number | null>(null);
   const createTimerRef = useRef<number | null>(null);
+  const createTapStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastCreateTriggerRef = useRef(0);
   const rejoiningRef = useRef(false);
   const songAudioRef = useRef<HTMLAudioElement | null>(null);
   const songMutedRef = useRef(false);
@@ -773,15 +775,26 @@ export default function App() {
       }
     };
 
-    const socket = new GameSocket(handleMessage, (status) => {
-      setConnStatus(status);
-      if (status === 'disconnected' && socket.getActiveSession()?.code) {
-        rejoiningRef.current = true;
-      }
-      if (status === 'connected') {
-        socket.send({ type: 'net:ping', sentAt: performance.now() });
-      }
-    });
+    const socket = new GameSocket(
+      handleMessage,
+      (status) => {
+        setConnStatus(status);
+        if (status === 'disconnected' && socket.getActiveSession()?.code) {
+          rejoiningRef.current = true;
+        }
+        if (status === 'connected') {
+          socket.send({ type: 'net:ping', sentAt: performance.now() });
+        }
+      },
+      (reason) => {
+        if (createTimerRef.current !== null) {
+          window.clearTimeout(createTimerRef.current);
+          createTimerRef.current = null;
+        }
+        setCreatingRoom(false);
+        setErrorMsg(reason);
+      },
+    );
     socketRef.current = socket;
 
     const voice = new VoiceChatManager(
@@ -843,10 +856,22 @@ export default function App() {
   };
 
   const handleCreateRoom = () => {
+    const now = Date.now();
+    if (now - lastCreateTriggerRef.current < 450) return;
+    lastCreateTriggerRef.current = now;
+
     void soundEngine.unlock();
     setErrorMsg(null);
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
+
+    const sock = socketRef.current;
+    if (!sock) {
+      setCreatingRoom(false);
+      setErrorMsg('تعذر تجهيز الاتصال، اعمل تحديث للصفحة وجرّب تاني.');
+      return;
+    }
+
     setCreatingRoom(true);
     if (createTimerRef.current !== null) {
       window.clearTimeout(createTimerRef.current);
@@ -854,9 +879,26 @@ export default function App() {
     createTimerRef.current = window.setTimeout(() => {
       createTimerRef.current = null;
       setCreatingRoom(false);
-      setErrorMsg('تعذر الاتصال بالسيرفر، تأكد من النت وجرّب تاني.');
+      void fetch('/api/health', { cache: 'no-store' })
+        .then((res) => {
+          if (res.ok) {
+            setErrorMsg('السيرفر شغال لكن الاتصال المباشر متأخر، اضغط إنشاء أوضة تاني أو اعمل تحديث للصفحة.');
+          } else {
+            setErrorMsg('تعذر الاتصال بالسيرفر، تأكد من النت وجرّب تاني.');
+          }
+        })
+        .catch(() => {
+          setErrorMsg('تعذر الاتصال بالسيرفر، تأكد من النت وجرّب تاني.');
+        });
     }, 8000);
-    socketRef.current?.createRoom(name, selectedTool);
+
+    sock.createRoom(name, selectedTool);
+
+    // Dismiss mobile keyboard after dispatching so layout shift can never cancel the tap
+    const active = document.activeElement as HTMLElement | null;
+    if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+      active.blur();
+    }
   };
 
   const handleJoinRoom = (e?: React.FormEvent) => {
@@ -1275,8 +1317,8 @@ export default function App() {
 
       {/* HOME SCREEN */}
       {screen === 'home' && (
-        <div className="touch-scroll fixed inset-0 z-20 flex flex-col items-center overflow-y-auto bg-black/45 px-4 py-4">
-          <div className="my-auto w-full max-w-md border border-stone-700/60 bg-[#0d0d10]/88 p-5 shadow-2xl sm:p-7">
+        <div className="touch-scroll fixed inset-0 z-20 flex flex-col items-center overflow-y-auto bg-black/45 px-4 pt-6 pb-8 sm:py-4">
+          <div className="w-full max-w-md border border-stone-700/60 bg-[#0d0d10]/88 p-5 shadow-2xl sm:my-auto sm:p-7">
             <div className="mb-5 text-center">
               <ModyZoneLogo />
               <p className="mt-2 text-sm text-stone-400">
@@ -1334,11 +1376,41 @@ export default function App() {
               <button
                 type="button"
                 disabled={creatingRoom}
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'touch') {
+                    createTapStartRef.current = { x: e.clientX, y: e.clientY };
+                  }
+                }}
+                onPointerUp={(e) => {
+                  if (e.pointerType !== 'touch' || creatingRoom) return;
+                  const start = createTapStartRef.current;
+                  createTapStartRef.current = null;
+                  if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 14) {
+                    handleCreateRoom();
+                  }
+                }}
+                onPointerCancel={() => {
+                  createTapStartRef.current = null;
+                }}
                 onClick={handleCreateRoom}
-                className="touch-btn w-full bg-amber-700 py-3 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600 active:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
+                className="touch-btn w-full cursor-pointer bg-amber-700 py-3.5 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600 active:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {creatingRoom ? 'جاري الاتصال وإنشاء الأوضة...' : 'إنشاء أوضة جديدة'}
               </button>
+
+              {errorMsg && (
+                <p className="border border-red-900/70 bg-red-950/60 px-3 py-2 text-center text-xs text-red-200">
+                  {errorMsg}
+                </p>
+              )}
+
+              {connStatus !== 'connected' && (
+                <p className="text-center text-xs text-stone-400">
+                  {connStatus === 'disconnected'
+                    ? 'انقطع الاتصال بالسيرفر، جاري إعادة المحاولة...'
+                    : 'جاري الاتصال بالسيرفر...'}
+                </p>
+              )}
 
               <div className="flex items-center gap-3 py-1 text-xs text-stone-500">
                 <div className="h-px flex-1 bg-stone-800" />
@@ -1358,25 +1430,11 @@ export default function App() {
                 />
                 <button
                   type="submit"
-                  className="touch-btn shrink-0 border border-stone-600 bg-stone-800 px-5 py-2.5 text-sm font-medium text-stone-100 transition-colors hover:bg-stone-700 active:bg-stone-600 whitespace-nowrap"
+                  className="touch-btn shrink-0 cursor-pointer border border-stone-600 bg-stone-800 px-5 py-2.5 text-sm font-medium text-stone-100 transition-colors hover:bg-stone-700 active:bg-stone-600 whitespace-nowrap"
                 >
                   دخول
                 </button>
               </form>
-
-              {errorMsg && (
-                <p className="border border-red-900/70 bg-red-950/60 px-3 py-2 text-center text-xs text-red-200">
-                  {errorMsg}
-                </p>
-              )}
-
-              {connStatus !== 'connected' && (
-                <p className="text-center text-xs text-stone-400">
-                  {connStatus === 'disconnected'
-                    ? 'انقطع الاتصال بالسيرفر، جاري إعادة المحاولة...'
-                    : 'جاري الاتصال بالسيرفر...'}
-                </p>
-              )}
             </div>
 
             <div className="mt-6 flex items-center justify-between gap-2 border-t border-stone-800/80 pt-4 text-xs text-stone-500">
@@ -1598,7 +1656,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleToggleMic}
-                className={`relative flex flex-1 items-center justify-center gap-2 overflow-hidden border py-2.5 text-xs font-medium transition-colors ${
+                className={`touch-btn relative flex flex-1 items-center justify-center gap-2 overflow-hidden border py-2.5 text-xs font-medium transition-colors ${
                   micOn
                     ? 'border-sky-400/65 bg-sky-950/75 text-sky-100'
                     : 'border-stone-700/80 bg-[#141418] text-stone-200 hover:border-sky-500/55'
@@ -1623,7 +1681,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleToggleDeafen}
-                className={`flex flex-1 items-center justify-center gap-2 border py-2.5 text-xs font-medium transition-colors ${
+                className={`touch-btn flex flex-1 items-center justify-center gap-2 border py-2.5 text-xs font-medium transition-colors ${
                   deafened
                     ? 'border-red-500/65 bg-red-950/75 text-red-100'
                     : 'border-stone-700/80 bg-[#141418] text-stone-200 hover:border-amber-500/55'
@@ -1641,7 +1699,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleStartExplore}
-                  className="flex flex-1 items-center justify-center gap-2 bg-amber-700 py-3 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600"
+                  className="touch-btn flex flex-1 items-center justify-center gap-2 bg-amber-700 py-3 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600"
                 >
                   <DoorOpen className="h-4 w-4" />
                   <span>ادخل البيت</span>
@@ -1655,7 +1713,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleLeaveRoom}
-                className="flex items-center justify-center gap-1.5 border border-stone-700 px-4 py-3 text-sm text-stone-300 transition-colors hover:border-stone-500 hover:text-stone-100 whitespace-nowrap"
+                className="touch-btn flex items-center justify-center gap-1.5 border border-stone-700 px-4 py-3 text-sm text-stone-300 transition-colors hover:border-stone-500 hover:text-stone-100 whitespace-nowrap"
               >
                 <LogOut className="h-4 w-4" />
                 <span>خروج</span>

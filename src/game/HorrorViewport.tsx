@@ -1238,6 +1238,14 @@ export function HorrorViewport({
         swapWorldMap(state.mapId);
       }
 
+      // Skip expensive real-time planar mirror passes outside gameplay (keeps mobile UI snappy)
+      const mirrorsActive = state.phase === 'exploring';
+      for (const m of house.extras.mirrors) {
+        if (m.refl && m.refl.visible !== mirrorsActive) {
+          m.refl.visible = mirrorsActive;
+        }
+      }
+
       // 1. Sconce flicker + Friday Night blackout dimming
       const blackoutMul = state.blackout ? 0.06 : 1;
       for (const sc of house.sconces) {
@@ -2047,6 +2055,8 @@ export function HorrorViewport({
 
       if (isSoftwareGl) {
         afterDraw(tick);
+      } else if (isMobile && state.phase !== 'exploring') {
+        frameId = window.setTimeout(tick, 66);
       } else {
         frameId = requestAnimationFrame(tick);
       }
