@@ -1,0 +1,998 @@
+import * as THREE from 'three';
+import {
+  DOOR_HEADERS,
+  DOOR_HEIGHT,
+  DOORS,
+  EXIT_DOOR,
+  FURNITURE,
+  HOUSE_HALF_D,
+  HOUSE_HALF_W,
+  ROOMS,
+  WALL_HEIGHT,
+  WALL_SCONCES,
+  WALLS,
+  WARDROBES,
+  type DoorDef,
+  type FurnitureDef,
+  type WardrobeDef,
+} from '../shared/houseMap';
+import type { HouseTextures } from './textures';
+
+export interface DoorRig {
+  def: DoorDef;
+  pivot: THREE.Group;
+  targetAngle: number;
+  currentAngle: number;
+}
+
+export interface WardrobeRig {
+  def: WardrobeDef;
+  group: THREE.Group;
+  leftDoor: THREE.Object3D;
+  rightDoor: THREE.Object3D;
+  occupied: boolean;
+}
+
+export interface SconceRig {
+  light: THREE.PointLight;
+  bulbMat: THREE.MeshStandardMaterial;
+  baseIntensity: number;
+  flickerSpeed: number;
+  phase: number;
+}
+
+export interface BuiltHouse {
+  group: THREE.Group;
+  doors: Map<string, DoorRig>;
+  wardrobes: Map<string, WardrobeRig>;
+  sconces: SconceRig[];
+  dustPoints: THREE.Points;
+  dispose: () => void;
+}
+
+export function buildAbandonedHouse(
+  textures: HouseTextures,
+  isSoftwareGl: boolean,
+  isMobile = false,
+): BuiltHouse {
+  const lowPerf = isSoftwareGl || isMobile;
+  const group = new THREE.Group();
+  const geometries: THREE.BufferGeometry[] = [];
+  const materials: THREE.Material[] = [];
+
+  const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+    geometries.push(g);
+    return g;
+  };
+  const trackMat = <T extends THREE.Material>(m: T): T => {
+    materials.push(m);
+    return m;
+  };
+
+  // Shared PBR materials
+  const trimMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e1510, roughness: 0.78, metalness: 0.05 }),
+  );
+  const darkWoodMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x352418, roughness: 0.72, metalness: 0.04 }),
+  );
+  const agedWoodMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x4b3526, roughness: 0.85, metalness: 0.02 }),
+  );
+  const brassMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xb08b4f, roughness: 0.32, metalness: 0.85 }),
+  );
+  const rustedIronMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x302e2c, roughness: 0.62, metalness: 0.78 }),
+  );
+  const fabricMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x3b2b29, roughness: 0.96, metalness: 0.0 }),
+  );
+  const mattressMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x6e6a61, roughness: 0.98, metalness: 0.0 }),
+  );
+  const doorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.doorWood,
+      roughness: 0.76,
+      metalness: 0.06,
+    }),
+  );
+  const wardrobeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.wardrobeWood,
+      roughness: 0.72,
+      metalness: 0.05,
+    }),
+  );
+
+  // 1. Floors per room (distinct textures: wood, cracked tile, stone)
+  const woodFloorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.woodFloor,
+      bumpMap: textures.woodFloorBump,
+      bumpScale: 0.035,
+      roughness: 0.78,
+      metalness: 0.04,
+    }),
+  );
+  const tileFloorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.tileFloor,
+      roughness: 0.62,
+      metalness: 0.08,
+    }),
+  );
+  const stoneFloorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.stoneFloor,
+      roughness: 0.92,
+      metalness: 0.02,
+    }),
+  );
+
+  for (const r of ROOMS) {
+    const rw = r.maxX - r.minX;
+    const rd = r.maxZ - r.minZ;
+    const floorGeo = trackGeo(new THREE.PlaneGeometry(rw, rd));
+    // Scale UVs cleanly so tile density matches real meters
+    const uv = floorGeo.attributes.uv;
+    const scale = r.floorType === 'wood' ? 0.1 : 0.25;
+    for (let i = 0; i < uv.count; i++) {
+      uv.setXY(i, uv.getX(i) * rw * scale, uv.getY(i) * rd * scale);
+    }
+    const mat =
+      r.floorType === 'tile'
+        ? tileFloorMat
+        : r.floorType === 'stone'
+          ? stoneFloorMat
+          : woodFloorMat;
+    const mesh = new THREE.Mesh(floorGeo, mat);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set((r.minX + r.maxX) / 2, 0, (r.minZ + r.maxZ) / 2);
+    mesh.receiveShadow = !lowPerf;
+    group.add(mesh);
+  }
+
+  // Foyer vintage rug (slightly offset above floor to prevent Z-fighting)
+  const rugGeo = trackGeo(new THREE.PlaneGeometry(4.4, 6.2));
+  const rugMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.rug,
+      roughness: 0.95,
+      metalness: 0.0,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    }),
+  );
+  const rugMesh = new THREE.Mesh(rugGeo, rugMat);
+  rugMesh.rotation.x = -Math.PI / 2;
+  rugMesh.position.set(0, 0.022, 6.8);
+  rugMesh.receiveShadow = !lowPerf;
+  group.add(rugMesh);
+
+  // 2. Ceiling
+  const ceilGeo = trackGeo(new THREE.PlaneGeometry(HOUSE_HALF_W * 2 + 1, HOUSE_HALF_D * 2 + 1));
+  const ceilMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.ceiling,
+      roughness: 0.94,
+      metalness: 0.0,
+    }),
+  );
+  const ceilMesh = new THREE.Mesh(ceilGeo, ceilMat);
+  ceilMesh.rotation.x = Math.PI / 2;
+  ceilMesh.position.set(0, WALL_HEIGHT, 0);
+  group.add(ceilMesh);
+
+  // Exposed wooden ceiling beams across central corridor & foyer for architectural scale
+  const beamGeo = trackGeo(new THREE.BoxGeometry(0.28, 0.26, 4.0));
+  for (let bx = -14; bx <= 14; bx += 4) {
+    const beam = new THREE.Mesh(beamGeo, trimMat);
+    beam.position.set(bx, WALL_HEIGHT - 0.13, -2);
+    group.add(beam);
+  }
+  const foyerBeamGeo = trackGeo(new THREE.BoxGeometry(12.0, 0.24, 0.26));
+  for (let bz = 2; bz <= 12; bz += 3.5) {
+    const beam = new THREE.Mesh(foyerBeamGeo, trimMat);
+    beam.position.set(0, WALL_HEIGHT - 0.12, bz);
+    group.add(beam);
+  }
+
+  // 3. Walls with per-segment UV scaled plaster texture
+  const makeWallMesh = (len: number, height: number, thick: number): THREE.Mesh => {
+    const wallTex = textures.plasterWall.clone();
+    wallTex.needsUpdate = true;
+    wallTex.repeat.set(Math.max(1, len / 3.2), 1);
+    const bumpTex = textures.plasterWallBump.clone();
+    bumpTex.needsUpdate = true;
+    bumpTex.repeat.set(Math.max(1, len / 3.2), 1);
+    const mat = trackMat(
+      new THREE.MeshStandardMaterial({
+        map: wallTex,
+        bumpMap: bumpTex,
+        bumpScale: 0.025,
+        roughness: 0.88,
+        metalness: 0.02,
+      }),
+    );
+    const geo = trackGeo(new THREE.BoxGeometry(len, height, thick));
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.receiveShadow = !lowPerf;
+    mesh.castShadow = false;
+    return mesh;
+  };
+
+  for (const w of WALLS) {
+    const dx = w.x2 - w.x1;
+    const dz = w.z2 - w.z1;
+    const len = Math.hypot(dx, dz);
+    const cx = (w.x1 + w.x2) / 2;
+    const cz = (w.z1 + w.z2) / 2;
+    const mesh = makeWallMesh(len, w.height, w.thickness);
+    mesh.position.set(cx, w.height / 2, cz);
+    if (Math.abs(dz) > Math.abs(dx)) {
+      mesh.rotation.y = Math.PI / 2;
+    }
+    group.add(mesh);
+
+    // Upper crown molding trim
+    const crownGeo = trackGeo(new THREE.BoxGeometry(len, 0.14, w.thickness + 0.08));
+    const crown = new THREE.Mesh(crownGeo, trimMat);
+    crown.position.set(cx, w.height - 0.07, cz);
+    if (Math.abs(dz) > Math.abs(dx)) {
+      crown.rotation.y = Math.PI / 2;
+    }
+    group.add(crown);
+  }
+
+  // Door headers & archway lintels
+  const headerMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x3b3d37,
+      roughness: 0.9,
+      metalness: 0.02,
+    }),
+  );
+  for (const h of DOOR_HEADERS) {
+    const dx = h.x2 - h.x1;
+    const dz = h.z2 - h.z1;
+    const len = Math.hypot(dx, dz) + 0.04;
+    const ht = h.topY - h.bottomY;
+    const geo = trackGeo(new THREE.BoxGeometry(len, ht, h.thickness));
+    const mesh = new THREE.Mesh(geo, headerMat);
+    mesh.position.set((h.x1 + h.x2) / 2, h.bottomY + ht / 2, (h.z1 + h.z2) / 2);
+    if (Math.abs(dz) > Math.abs(dx)) {
+      mesh.rotation.y = Math.PI / 2;
+    }
+    group.add(mesh);
+  }
+
+  // Wide Foyer-to-Corridor archway wooden pillars
+  const archPostGeo = trackGeo(new THREE.BoxGeometry(0.24, 2.75, 0.46));
+  const archLintelGeo = trackGeo(new THREE.BoxGeometry(3.48, 0.22, 0.48));
+  for (const px of [-1.5, 1.5]) {
+    const post = new THREE.Mesh(archPostGeo, trimMat);
+    post.position.set(px, 2.75 / 2, 0);
+    group.add(post);
+  }
+  const archLintel = new THREE.Mesh(archLintelGeo, trimMat);
+  archLintel.position.set(0, 2.75, 0);
+  group.add(archLintel);
+
+  // 4. Interactive Hinged Wooden Doors
+  const doors = new Map<string, DoorRig>();
+  const leafGeo = trackGeo(new THREE.BoxGeometry(1.54, DOOR_HEIGHT - 0.06, 0.09));
+  const knobGeo = trackGeo(new THREE.SphereGeometry(0.045, 10, 8));
+  const backplateGeo = trackGeo(new THREE.BoxGeometry(0.06, 0.2, 0.018));
+  const framePostGeo = trackGeo(new THREE.BoxGeometry(0.11, DOOR_HEIGHT, 0.44));
+  const frameTopGeo = trackGeo(new THREE.BoxGeometry(1.74, 0.12, 0.44));
+
+  for (const d of DOORS) {
+    const frameGroup = new THREE.Group();
+    frameGroup.position.set(d.x, 0, d.z);
+    if (d.axis === 'z') {
+      frameGroup.rotation.y = Math.PI / 2;
+    }
+
+    // Door casing
+    const postL = new THREE.Mesh(framePostGeo, trimMat);
+    postL.position.set(-d.width / 2, DOOR_HEIGHT / 2, 0);
+    const postR = new THREE.Mesh(framePostGeo, trimMat);
+    postR.position.set(d.width / 2, DOOR_HEIGHT / 2, 0);
+    const topBar = new THREE.Mesh(frameTopGeo, trimMat);
+    topBar.position.set(0, DOOR_HEIGHT, 0);
+    frameGroup.add(postL, postR, topBar);
+
+    // Hinge pivot at left or right side of frame
+    const pivot = new THREE.Group();
+    const hingeOffset = (d.width / 2 - 0.03) * d.hingeSide;
+    pivot.position.set(hingeOffset, 0, 0);
+
+    const leaf = new THREE.Mesh(leafGeo, doorMat);
+    const dir = -d.hingeSide;
+    leaf.position.set(dir * (1.54 / 2), (DOOR_HEIGHT - 0.06) / 2 + 0.02, 0);
+    leaf.castShadow = !lowPerf;
+    leaf.receiveShadow = !lowPerf;
+
+    // Brass handles both sides
+    const handleX = dir * 1.32;
+    const plateF = new THREE.Mesh(backplateGeo, brassMat);
+    plateF.position.set(handleX, 1.02, 0.052);
+    const knobF = new THREE.Mesh(knobGeo, brassMat);
+    knobF.position.set(handleX, 1.02, 0.095);
+    const plateB = new THREE.Mesh(backplateGeo, brassMat);
+    plateB.position.set(handleX, 1.02, -0.052);
+    const knobB = new THREE.Mesh(knobGeo, brassMat);
+    knobB.position.set(handleX, 1.02, -0.095);
+
+    pivot.add(leaf, plateF, knobF, plateB, knobB);
+    frameGroup.add(pivot);
+    group.add(frameGroup);
+
+    doors.set(d.id, {
+      def: d,
+      pivot,
+      targetAngle: 0,
+      currentAngle: 0,
+    });
+  }
+
+  // 5. Locked Exit Door (South Wall of Main Foyer)
+  const exitGroup = new THREE.Group();
+  exitGroup.position.set(EXIT_DOOR.x, 0, EXIT_DOOR.z - 0.22);
+  const exitFramePostGeo = trackGeo(new THREE.BoxGeometry(0.18, EXIT_DOOR.height + 0.1, 0.26));
+  const exitFrameTopGeo = trackGeo(new THREE.BoxGeometry(EXIT_DOOR.width + 0.36, 0.2, 0.28));
+  const exitPostL = new THREE.Mesh(exitFramePostGeo, rustedIronMat);
+  exitPostL.position.set(-EXIT_DOOR.width / 2 - 0.06, EXIT_DOOR.height / 2, 0);
+  const exitPostR = new THREE.Mesh(exitFramePostGeo, rustedIronMat);
+  exitPostR.position.set(EXIT_DOOR.width / 2 + 0.06, EXIT_DOOR.height / 2, 0);
+  const exitTop = new THREE.Mesh(exitFrameTopGeo, rustedIronMat);
+  exitTop.position.set(0, EXIT_DOOR.height + 0.05, 0);
+
+  const exitLeafGeo = trackGeo(new THREE.BoxGeometry(EXIT_DOOR.width / 2 - 0.03, EXIT_DOOR.height, 0.14));
+  const exitLeafL = new THREE.Mesh(exitLeafGeo, darkWoodMat);
+  exitLeafL.position.set(-EXIT_DOOR.width / 4, EXIT_DOOR.height / 2, 0);
+  const exitLeafR = new THREE.Mesh(exitLeafGeo, darkWoodMat);
+  exitLeafR.position.set(EXIT_DOOR.width / 4, EXIT_DOOR.height / 2, 0);
+
+  // Heavy iron locking bar & padlock
+  const barGeo = trackGeo(new THREE.BoxGeometry(EXIT_DOOR.width - 0.15, 0.12, 0.08));
+  const bar = new THREE.Mesh(barGeo, rustedIronMat);
+  bar.position.set(0, 1.18, -0.11);
+  const lockBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.28, 0.1)), brassMat);
+  lockBody.position.set(0, 1.06, -0.15);
+  const lockShackle = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.08, 0.025, 8, 16, Math.PI)),
+    rustedIronMat,
+  );
+  lockShackle.position.set(0, 1.2, -0.15);
+
+  // Glowing red Exit Sign above door
+  const signGeo = trackGeo(new THREE.BoxGeometry(1.45, 0.44, 0.12));
+  const signMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.exitSign,
+      emissive: new THREE.Color(0x9b2222),
+      emissiveMap: textures.exitSign,
+      emissiveIntensity: 1.45,
+      roughness: 0.4,
+    }),
+  );
+  const signMesh = new THREE.Mesh(signGeo, signMat);
+  signMesh.position.set(0, EXIT_DOOR.height + 0.48, -0.05);
+  // Rotate so the Arabic text faces -Z (into the foyer)
+  signMesh.rotation.y = Math.PI;
+
+  const exitLight = new THREE.PointLight(0xb83030, 3.8, 9, 1.8);
+  exitLight.position.set(0, EXIT_DOOR.height + 0.35, -0.65);
+
+  exitGroup.add(
+    exitPostL,
+    exitPostR,
+    exitTop,
+    exitLeafL,
+    exitLeafR,
+    bar,
+    lockBody,
+    lockShackle,
+    signMesh,
+    exitLight,
+  );
+  group.add(exitGroup);
+
+  // 6. Hiding Wardrobes (7 interactive slatted cabinets)
+  const wardrobes = new Map<string, WardrobeRig>();
+  for (const w of WARDROBES) {
+    const wg = new THREE.Group();
+    wg.position.set(w.x, 0, w.z);
+    // Align local -Z as front opening direction (matching facingYaw camera convention)
+    wg.rotation.y = w.facingYaw;
+
+    const h = 2.38;
+    const panelThick = 0.08;
+    const backGeo = trackGeo(new THREE.BoxGeometry(w.width, h, panelThick));
+    const sideGeo = trackGeo(new THREE.BoxGeometry(panelThick, h, w.depth));
+    const topGeo = trackGeo(new THREE.BoxGeometry(w.width + 0.16, 0.14, w.depth + 0.12));
+    const baseGeo = trackGeo(new THREE.BoxGeometry(w.width + 0.1, 0.14, w.depth + 0.08));
+
+    const back = new THREE.Mesh(backGeo, darkWoodMat);
+    back.position.set(0, h / 2, w.depth / 2 - panelThick / 2);
+
+    const sideL = new THREE.Mesh(sideGeo, darkWoodMat);
+    sideL.position.set(-w.width / 2 + panelThick / 2, h / 2, 0);
+    const sideR = new THREE.Mesh(sideGeo, darkWoodMat);
+    sideR.position.set(w.width / 2 - panelThick / 2, h / 2, 0);
+
+    const top = new THREE.Mesh(topGeo, trimMat);
+    top.position.set(0, h + 0.05, 0);
+    const base = new THREE.Mesh(baseGeo, trimMat);
+    base.position.set(0, 0.07, 0);
+
+    // Hinged slatted double doors on local -Z face
+    const doorW = (w.width - panelThick * 2) / 2 - 0.01;
+    const doorH = h - 0.18;
+    const wDoorGeo = trackGeo(new THREE.BoxGeometry(doorW, doorH, 0.06));
+    const wKnobGeo = trackGeo(new THREE.SphereGeometry(0.032, 8, 8));
+
+    const leftPivot = new THREE.Group();
+    leftPivot.position.set(-w.width / 2 + panelThick, 0.14, -w.depth / 2 + 0.03);
+    const leftMesh = new THREE.Mesh(wDoorGeo, wardrobeMat);
+    leftMesh.position.set(doorW / 2, doorH / 2, 0);
+    const leftKnob = new THREE.Mesh(wKnobGeo, brassMat);
+    leftKnob.position.set(doorW - 0.1, doorH * 0.48, -0.055);
+    leftPivot.add(leftMesh, leftKnob);
+
+    const rightPivot = new THREE.Group();
+    rightPivot.position.set(w.width / 2 - panelThick, 0.14, -w.depth / 2 + 0.03);
+    const rightMesh = new THREE.Mesh(wDoorGeo, wardrobeMat);
+    rightMesh.position.set(-doorW / 2, doorH / 2, 0);
+    const rightKnob = new THREE.Mesh(wKnobGeo, brassMat);
+    rightKnob.position.set(-doorW + 0.1, doorH * 0.48, -0.055);
+    rightPivot.add(rightMesh, rightKnob);
+
+    wg.add(back, sideL, sideR, top, base, leftPivot, rightPivot);
+    group.add(wg);
+
+    wardrobes.set(w.id, {
+      def: w,
+      group: wg,
+      leftDoor: leftPivot,
+      rightDoor: rightPivot,
+      occupied: false,
+    });
+  }
+
+  // 7. Composite Procedural Furniture
+  const addFurniture = (f: FurnitureDef) => {
+    const fg = new THREE.Group();
+    fg.position.set(f.x, 0, f.z);
+    fg.rotation.y = f.rotationY;
+
+    const legGeo = trackGeo(new THREE.BoxGeometry(0.09, 0.72, 0.09));
+
+    switch (f.kind) {
+      case 'bed': {
+        const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, 0.28, f.d)), darkWoodMat);
+        frame.position.y = 0.28;
+        const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w + 0.08, 1.15, 0.14)), trimMat);
+        head.position.set(0, 0.58, -f.d / 2 + 0.07);
+        const foot = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w + 0.06, 0.65, 0.12)), trimMat);
+        foot.position.set(0, 0.32, f.d / 2 - 0.06);
+        const mattress = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w - 0.16, 0.24, f.d - 0.26)),
+          mattressMat,
+        );
+        mattress.position.y = 0.52;
+        const blanket = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w - 0.12, 0.2, f.d * 0.58)),
+          fabricMat,
+        );
+        blanket.position.set(0, 0.56, 0.34);
+        const pillow = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.85, 0.14, 0.45)),
+          mattressMat,
+        );
+        pillow.position.set(-0.35, 0.69, -f.d / 2 + 0.45);
+        pillow.rotation.y = 0.08;
+        fg.add(frame, head, foot, mattress, blanket, pillow);
+        break;
+      }
+
+      case 'bookshelf': {
+        const back = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, f.h, 0.06)), trimMat);
+        back.position.set(0, f.h / 2, -f.d / 2 + 0.03);
+        const sideL = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, f.h, f.d)), darkWoodMat);
+        sideL.position.set(-f.w / 2 + 0.04, f.h / 2, 0);
+        const sideR = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, f.h, f.d)), darkWoodMat);
+        sideR.position.set(f.w / 2 - 0.04, f.h / 2, 0);
+        fg.add(back, sideL, sideR);
+
+        const bookPalette = [0x4a2926, 0x2a3b33, 0x3b3525, 0x293242, 0x524234];
+        const shelfGeo = trackGeo(new THREE.BoxGeometry(f.w - 0.12, 0.06, f.d - 0.05));
+        for (let s = 0; s < 5; s++) {
+          const sy = 0.14 + s * 0.55;
+          const shelf = new THREE.Mesh(shelfGeo, agedWoodMat);
+          shelf.position.y = sy;
+          fg.add(shelf);
+          if (s < 4) {
+            for (let b = 0; b < 5; b++) {
+              const bh = 0.28 + ((s * 7 + b * 3) % 4) * 0.04;
+              const bw = 0.08 + ((b + s) % 3) * 0.025;
+              const bMat = trackMat(
+                new THREE.MeshStandardMaterial({
+                  color: bookPalette[(s + b) % bookPalette.length],
+                  roughness: 0.9,
+                }),
+              );
+              const book = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(bw, bh, 0.28)), bMat);
+              book.position.set(-f.w / 2 + 0.25 + b * 0.34, sy + 0.03 + bh / 2, 0.05);
+              if (b === 3 && s === 1) book.rotation.z = 0.22;
+              fg.add(book);
+            }
+          }
+        }
+        break;
+      }
+
+      case 'diningTable':
+      case 'table':
+      case 'desk':
+      case 'consoleTable':
+      case 'coffeeTable': {
+        const topThick = 0.08;
+        const top = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w, topThick, f.d)),
+          f.kind === 'coffeeTable' ? agedWoodMat : darkWoodMat,
+        );
+        top.position.y = f.h - topThick / 2;
+        fg.add(top);
+
+        const lh = f.h - topThick;
+        const scaledLeg = trackGeo(new THREE.BoxGeometry(0.08, lh, 0.08));
+        const ox = f.w / 2 - 0.12;
+        const oz = f.d / 2 - 0.12;
+        for (const sx of [-1, 1]) {
+          for (const sz of [-1, 1]) {
+            const leg = new THREE.Mesh(scaledLeg, trimMat);
+            leg.position.set(sx * ox, lh / 2, sz * oz);
+            fg.add(leg);
+          }
+        }
+        if (f.kind === 'diningTable') {
+          // Brass candlesticks on table
+          for (const cx of [-0.65, 0.65]) {
+            const base = new THREE.Mesh(
+              trackGeo(new THREE.CylinderGeometry(0.04, 0.08, 0.24, 10)),
+              brassMat,
+            );
+            base.position.set(cx, f.h + 0.12, 0);
+            const wax = new THREE.Mesh(
+              trackGeo(new THREE.CylinderGeometry(0.02, 0.022, 0.16, 8)),
+              mattressMat,
+            );
+            wax.position.set(cx, f.h + 0.3, 0);
+            fg.add(base, wax);
+          }
+        }
+        break;
+      }
+
+      case 'chair': {
+        const seat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.48, 0.06, 0.48)), agedWoodMat);
+        seat.position.y = 0.45;
+        const back = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.48, 0.46, 0.06)), darkWoodMat);
+        back.position.set(0, 0.71, -0.21);
+        const cLeg = trackGeo(new THREE.BoxGeometry(0.055, 0.45, 0.055));
+        for (const sx of [-0.19, 0.19]) {
+          for (const sz of [-0.19, 0.19]) {
+            const l = new THREE.Mesh(cLeg, trimMat);
+            l.position.set(sx, 0.225, sz);
+            fg.add(l);
+          }
+        }
+        fg.add(seat, back);
+        break;
+      }
+
+      case 'counter': {
+        const body = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w, f.h - 0.08, f.d)),
+          darkWoodMat,
+        );
+        body.position.y = (f.h - 0.08) / 2;
+        const slab = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w + 0.06, 0.08, f.d + 0.06)),
+          trackMat(new THREE.MeshStandardMaterial({ color: 0x52524e, roughness: 0.58 })),
+        );
+        slab.position.y = f.h - 0.04;
+        fg.add(body, slab);
+        break;
+      }
+
+      case 'stove': {
+        const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, f.h, f.d)), rustedIronMat);
+        body.position.y = f.h / 2;
+        const burnerGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.12, 0.04, 12));
+        for (const sx of [-0.2, 0.2]) {
+          for (const sz of [-0.22, 0.22]) {
+            const b = new THREE.Mesh(burnerGeo, trimMat);
+            b.position.set(sx, f.h + 0.02, sz);
+            fg.add(b);
+          }
+        }
+        const backPlate = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.08, 0.35, f.d)),
+          rustedIronMat,
+        );
+        backPlate.position.set(-f.w / 2 + 0.04, f.h + 0.17, 0);
+        fg.add(body, backPlate);
+        break;
+      }
+
+      case 'crates': {
+        const c1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.85, 0.78, 0.85)), agedWoodMat);
+        c1.position.set(-0.22, 0.39, 0.05);
+        const c2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.68, 0.62, 0.68)), darkWoodMat);
+        c2.position.set(0.28, 0.31, -0.15);
+        c2.rotation.y = 0.25;
+        const c3 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.56, 0.54, 0.56)), agedWoodMat);
+        c3.position.set(-0.18, 0.78 + 0.27, 0.02);
+        c3.rotation.y = -0.3;
+        fg.add(c1, c2, c3);
+        break;
+      }
+
+      case 'rack': {
+        for (const sx of [-f.w / 2 + 0.05, f.w / 2 - 0.05]) {
+          for (const sz of [-f.d / 2 + 0.05, f.d / 2 - 0.05]) {
+            const post = new THREE.Mesh(
+              trackGeo(new THREE.BoxGeometry(0.07, f.h, 0.07)),
+              rustedIronMat,
+            );
+            post.position.set(sx, f.h / 2, sz);
+            fg.add(post);
+          }
+        }
+        const shelfGeo = trackGeo(new THREE.BoxGeometry(f.w, 0.05, f.d));
+        for (let i = 0; i < 4; i++) {
+          const s = new THREE.Mesh(shelfGeo, agedWoodMat);
+          s.position.y = 0.3 + i * 0.6;
+          fg.add(s);
+        }
+        break;
+      }
+
+      case 'sofa': {
+        const base = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, 0.42, f.d)), fabricMat);
+        base.position.y = 0.21;
+        const back = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, 0.55, 0.22)), fabricMat);
+        back.position.set(0, 0.66, -f.d / 2 + 0.11);
+        const armL = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.35, f.d)), fabricMat);
+        armL.position.set(-f.w / 2 + 0.11, 0.54, 0);
+        const armR = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.35, f.d)), fabricMat);
+        armR.position.set(f.w / 2 - 0.11, 0.54, 0);
+        fg.add(base, back, armL, armR);
+        break;
+      }
+
+      case 'grandfatherClock': {
+        const base = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.68, 0.45, 0.62)), trimMat);
+        base.position.y = 0.225;
+        const trunk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.5, 1.35, 0.46)), darkWoodMat);
+        trunk.position.y = 0.45 + 0.675;
+        const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.64, 0.65, 0.56)), trimMat);
+        head.position.y = 1.8 + 0.325;
+        const dial = new THREE.Mesh(
+          trackGeo(new THREE.CircleGeometry(0.21, 20)),
+          trackMat(new THREE.MeshStandardMaterial({ color: 0xbfb499, roughness: 0.7 })),
+        );
+        dial.position.set(0, 2.13, 0.29);
+        const pendRod = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.02, 0.75, 0.02)), brassMat);
+        pendRod.position.set(0, 1.15, 0.24);
+        const pendBob = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.08, 0.03, 14)), brassMat);
+        pendBob.rotation.x = Math.PI / 2;
+        pendBob.position.set(0, 0.78, 0.24);
+        fg.add(base, trunk, head, dial, pendRod, pendBob);
+        break;
+      }
+
+      case 'cabinet':
+      case 'nightstand': {
+        const body = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w, f.h - 0.14, f.d)),
+          darkWoodMat,
+        );
+        body.position.y = (f.h - 0.14) / 2 + 0.1;
+        const top = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(f.w + 0.08, 0.06, f.d + 0.08)),
+          trimMat,
+        );
+        top.position.y = f.h - 0.03;
+        const knob = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.028, 8, 8)), brassMat);
+        knob.position.set(0, f.h * 0.55, f.d / 2 + 0.03);
+        fg.add(body, top, knob);
+        // keep unused ref clean
+        legGeo.dispose();
+        break;
+      }
+    }
+
+    group.add(fg);
+  };
+
+  for (const f of FURNITURE) {
+    addFurniture(f);
+  }
+
+  // Subtle decorative framed paintings on key walls
+  const frameOuterGeo = trackGeo(new THREE.BoxGeometry(1.18, 0.88, 0.06));
+  const canvasInnerGeo = trackGeo(new THREE.PlaneGeometry(1.0, 0.7));
+  const paintingPositions: Array<{ x: number; y: number; z: number; ry: number; color: number }> = [
+    { x: -3.2, y: 1.9, z: 13.78, ry: Math.PI, color: 0x262120 },
+    { x: 3.2, y: 1.9, z: 13.78, ry: Math.PI, color: 0x1d2326 },
+    { x: -4.5, y: 1.95, z: -3.78, ry: 0, color: 0x241f1b },
+    { x: 4.5, y: 1.95, z: -3.78, ry: 0, color: 0x212420 },
+  ];
+  for (const p of paintingPositions) {
+    const pg = new THREE.Group();
+    pg.position.set(p.x, p.y, p.z);
+    pg.rotation.y = p.ry;
+    const frame = new THREE.Mesh(frameOuterGeo, trimMat);
+    const art = new THREE.Mesh(
+      canvasInnerGeo,
+      trackMat(new THREE.MeshStandardMaterial({ color: p.color, roughness: 0.9 })),
+    );
+    art.position.z = 0.035;
+    pg.add(frame, art);
+    pg.rotation.z = p.x < 0 ? -0.04 : 0.03; // Slightly crooked abandoned look
+    group.add(pg);
+  }
+
+  // 8. Dim Flickering Wall Sconces
+  const sconces: SconceRig[] = [];
+  const plateGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.13, 0.04, 10));
+  const armGeo = trackGeo(new THREE.CylinderGeometry(0.018, 0.018, 0.22, 8));
+  const bulbGeo = trackGeo(new THREE.SphereGeometry(0.065, 10, 8));
+
+  WALL_SCONCES.forEach((sc, idx) => {
+    const sg = new THREE.Group();
+    sg.position.set(sc.x, sc.y, sc.z);
+    const yaw = Math.atan2(sc.nx, sc.nz);
+    sg.rotation.y = yaw;
+
+    const plate = new THREE.Mesh(plateGeo, brassMat);
+    plate.rotation.x = Math.PI / 2;
+    const arm = new THREE.Mesh(armGeo, brassMat);
+    arm.rotation.x = Math.PI / 2;
+    arm.position.set(0, -0.02, 0.12);
+
+    const bulbMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: sc.color,
+        emissive: new THREE.Color(sc.color),
+        emissiveIntensity: 1.8,
+        roughness: 0.25,
+      }),
+    );
+    const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+    bulb.position.set(0, 0.06, 0.2);
+
+    const light = new THREE.PointLight(sc.color, sc.intensity, sc.distance, 1.85);
+    light.position.set(0, 0.08, 0.42);
+    sg.add(plate, arm, bulb, light);
+    group.add(sg);
+
+    sconces.push({
+      light,
+      bulbMat,
+      baseIntensity: sc.intensity,
+      flickerSpeed: sc.flickerSpeed,
+      phase: idx * 2.17,
+    });
+  });
+
+  // 9. Floating atmospheric dust particles (reduced on mobile for smooth FPS)
+  const dustCount = isMobile ? 75 : 220;
+  const dustPositions = new Float32Array(dustCount * 3);
+  for (let i = 0; i < dustCount; i++) {
+    dustPositions[i * 3] = (Math.random() - 0.5) * 30;
+    dustPositions[i * 3 + 1] = 0.25 + Math.random() * (WALL_HEIGHT - 0.45);
+    dustPositions[i * 3 + 2] = (Math.random() - 0.5) * 26;
+  }
+  const dustGeo = trackGeo(new THREE.BufferGeometry());
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  const dustMat = trackMat(
+    new THREE.PointsMaterial({
+      color: 0xbcb3a3,
+      size: 0.045,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false,
+    }),
+  );
+  const dustPoints = new THREE.Points(dustGeo, dustMat);
+  group.add(dustPoints);
+
+  return {
+    group,
+    doors,
+    wardrobes,
+    sconces,
+    dustPoints,
+    dispose() {
+      for (const g of geometries) g.dispose();
+      for (const m of materials) m.dispose();
+    },
+  };
+}
+
+export interface RemotePlayerRig {
+  group: THREE.Group;
+  body: THREE.Group;
+  leftLeg: THREE.Mesh;
+  rightLeg: THREE.Mesh;
+  leftArm: THREE.Mesh;
+  rightArm: THREE.Group;
+  beamMesh: THREE.Mesh;
+  beamLight: THREE.PointLight | null;
+  labelSprite: THREE.Sprite;
+  dispose: () => void;
+}
+
+function makeNameSprite(name: string, accent: string): { sprite: THREE.Sprite; texture: THREE.CanvasTexture } {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 64);
+
+  ctx.fillStyle = 'rgba(10, 10, 12, 0.72)';
+  ctx.beginPath();
+  ctx.roundRect(24, 12, 208, 40, 8);
+  ctx.fill();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = '#f5f5f4';
+  ctx.font = 'bold 26px Tajawal, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(name.slice(0, 14), 128, 33);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.35, 0.34, 1);
+  sprite.position.set(0, 2.08, 0);
+  return { sprite, texture };
+}
+
+export function createPlayerAvatar(name: string, colorHex: string, isMobile = false): RemotePlayerRig {
+  const group = new THREE.Group();
+  const body = new THREE.Group();
+  group.add(body);
+
+  const geometries: THREE.BufferGeometry[] = [];
+  const materials: THREE.Material[] = [];
+  const g = <T extends THREE.BufferGeometry>(geo: T): T => {
+    geometries.push(geo);
+    return geo;
+  };
+  const m = <T extends THREE.Material>(mat: T): T => {
+    materials.push(mat);
+    return mat;
+  };
+
+  const coatMat = m(new THREE.MeshStandardMaterial({ color: 0x26282a, roughness: 0.85 }));
+  const scarfMat = m(new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.75 }));
+  const pantsMat = m(new THREE.MeshStandardMaterial({ color: 0x1a1c20, roughness: 0.9 }));
+  const skinMat = m(new THREE.MeshStandardMaterial({ color: 0xb09480, roughness: 0.7 }));
+  const metalMat = m(
+    new THREE.MeshStandardMaterial({ color: 0x3a3d40, metalness: 0.8, roughness: 0.3 }),
+  );
+
+  // Legs
+  const legGeo = g(new THREE.BoxGeometry(0.18, 0.76, 0.2));
+  const leftLeg = new THREE.Mesh(legGeo, pantsMat);
+  leftLeg.position.set(-0.12, 0.38, 0);
+  const rightLeg = new THREE.Mesh(legGeo, pantsMat);
+  rightLeg.position.set(0.12, 0.38, 0);
+  body.add(leftLeg, rightLeg);
+
+  // Torso coat + player color collar/scarf
+  const torso = new THREE.Mesh(g(new THREE.BoxGeometry(0.46, 0.66, 0.26)), coatMat);
+  torso.position.set(0, 1.09, 0);
+  const scarf = new THREE.Mesh(g(new THREE.CylinderGeometry(0.16, 0.19, 0.12, 12)), scarfMat);
+  scarf.position.set(0, 1.43, 0);
+  body.add(torso, scarf);
+
+  // Head + hair cap
+  const head = new THREE.Mesh(g(new THREE.SphereGeometry(0.165, 14, 12)), skinMat);
+  head.position.set(0, 1.62, 0);
+  const hair = new THREE.Mesh(
+    g(new THREE.SphereGeometry(0.172, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55)),
+    m(new THREE.MeshStandardMaterial({ color: 0x181310, roughness: 0.92 })),
+  );
+  hair.position.set(0, 1.64, 0.01);
+  body.add(head, hair);
+
+  // Left resting arm (swings in walk/run crossFade)
+  const leftArm = new THREE.Mesh(g(new THREE.BoxGeometry(0.13, 0.52, 0.14)), coatMat);
+  leftArm.position.set(-0.3, 1.12, 0);
+  body.add(leftArm);
+
+  // Right arm holding flashlight forward (-Z)
+  const rightArm = new THREE.Group();
+  rightArm.position.set(0.28, 1.32, 0);
+  const rArmMesh = new THREE.Mesh(g(new THREE.BoxGeometry(0.13, 0.13, 0.44)), coatMat);
+  rArmMesh.position.set(0, -0.02, -0.2);
+  const torch = new THREE.Mesh(g(new THREE.CylinderGeometry(0.032, 0.028, 0.2, 10)), metalMat);
+  torch.rotation.x = Math.PI / 2;
+  torch.position.set(0, -0.01, -0.44);
+  const lens = new THREE.Mesh(
+    g(new THREE.CircleGeometry(0.03, 10)),
+    m(
+      new THREE.MeshBasicMaterial({
+        color: 0xfff3d1,
+      }),
+    ),
+  );
+  lens.rotation.y = Math.PI;
+  lens.position.set(0, -0.01, -0.542);
+
+  // Soft volumetric flashlight cone
+  const coneGeo = g(new THREE.ConeGeometry(1.1, 4.2, 14, 1, true));
+  coneGeo.translate(0, -2.1, 0);
+  coneGeo.rotateX(Math.PI / 2);
+  const coneMat = m(
+    new THREE.MeshBasicMaterial({
+      color: 0xffe4b8,
+      transparent: true,
+      opacity: 0.08,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  );
+  const beamMesh = new THREE.Mesh(coneGeo, coneMat);
+  beamMesh.position.set(0, -0.01, -0.55);
+
+  const beamLight = isMobile ? null : new THREE.PointLight(0xffdfad, 2.0, 6, 2);
+  if (beamLight) {
+    beamLight.position.set(0, 0, -1.0);
+    rightArm.add(beamLight);
+  }
+
+  rightArm.add(rArmMesh, torch, lens, beamMesh);
+  body.add(rightArm);
+
+  const { sprite: labelSprite, texture: labelTex } = makeNameSprite(name, colorHex);
+  group.add(labelSprite);
+
+  return {
+    group,
+    body,
+    leftLeg,
+    rightLeg,
+    leftArm,
+    rightArm,
+    beamMesh,
+    beamLight,
+    labelSprite,
+    dispose() {
+      for (const geo of geometries) geo.dispose();
+      for (const mat of materials) mat.dispose();
+      labelTex.dispose();
+      labelSprite.material.dispose();
+    },
+  };
+}

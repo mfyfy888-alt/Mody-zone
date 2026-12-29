@@ -1,0 +1,121 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Amiri", Georgia, serif;
+  --font-sans: "Tajawal", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #09090b;
+    color: #e7e5e4;
+    font-family: var(--font-sans);
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.vignette-overlay {
+  background: radial-gradient(
+    ellipse at center,
+    transparent 45%,
+    rgba(0, 0, 0, 0.55) 82%,
+    rgba(0, 0, 0, 0.9) 100%
+  );
+}
+
+.wardrobe-slats {
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(6, 5, 4, 0.96) 0px,
+    rgba(6, 5, 4, 0.96) 14%,
+    transparent 14%,
+    transparent 20%
+  );
+}
+
+@keyframes modyBob {
+  0%, 100% {
+    transform: translateY(0px) rotate(-0.8deg);
+  }
+  50% {
+    transform: translateY(-7px) rotate(1deg);
+  }
+}
+
+@keyframes modyZoneWiggle {
+  0%, 100% {
+    transform: rotate(2.5deg) scale(1);
+  }
+  50% {
+    transform: rotate(-1.5deg) scale(1.04);
+  }
+}
+
+@keyframes modyBlink {
+  0%, 44%, 48%, 100% {
+    transform: scaleY(1);
+  }
+  46% {
+    transform: scaleY(0.1);
+  }
+}
+
+@keyframes modySpark {
+  0%, 100% {
+    transform: translate(328px, 34px) scale(0.85) rotate(0deg);
+    opacity: 0.78;
+  }
+  50% {
+    transform: translate(328px, 30px) scale(1.18) rotate(22deg);
+    opacity: 1;
+  }
+}
+
+.mody-logo-bob {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: modyBob 3.2s ease-in-out infinite;
+}
+
+.mody-zone-tilt {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: modyZoneWiggle 2.8s ease-in-out infinite;
+}
+
+.mody-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: modyBlink 4.2s ease-in-out infinite;
+}
+
+.mody-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: modySpark 2.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
