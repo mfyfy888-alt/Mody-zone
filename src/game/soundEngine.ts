@@ -1,18 +1,44 @@
 export type SurfaceType = 'wood' | 'tile' | 'stone';
 
+export const SOUND_FILES = {
+  ambience: '/sounds/ambience.mp3',
+  step_wood: '/sounds/step_wood.mp3',
+  step_tile: '/sounds/step_tile.mp3',
+  step_stone: '/sounds/step_stone.mp3',
+  jump: '/sounds/jump.mp3',
+  land: '/sounds/land.mp3',
+  door_open: '/sounds/door_open.mp3',
+  door_close: '/sounds/door_close.mp3',
+  wardrobe_open: '/sounds/wardrobe_open.mp3',
+  wardrobe_close: '/sounds/wardrobe_close.mp3',
+  flashlight_on: '/sounds/flashlight_on.mp3',
+  flashlight_off: '/sounds/flashlight_off.mp3',
+  drop: '/sounds/drop.mp3',
+  shatter: '/sounds/shatter.mp3',
+} as const;
+
+export type SoundKey = keyof typeof SOUND_FILES;
+
 /**
- * Zero-dependency procedural Web Audio API 3D positional sound engine.
- * - Unlocks cleanly on first user gesture (including iOS Safari silent buffer trick).
- * - Positions world sounds with HRTF PannerNode relative to player camera listener.
- * - Includes footsteps (surface-aware), jump/land, door creak/slam, wardrobe clack,
- *   flashlight click, object drop/shatter (ready for breakables phase), subtle room ambience,
- *   and a "Test Sound" sequence.
+ * 3D positional Web Audio engine for Mody zone.
+ * - Loads natural audio samples from `public/sounds/*.mp3` on first gesture.
+ * - Guards against SPA HTML fallbacks (`text/html`) when files are missing.
+ * - Automatically falls back to synthesized procedural audio for any missing file.
+ * - Positions world sounds with HRTF PannerNode relative to the player camera.
  */
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private ambienceGain: GainNode | null = null;
+  private ambienceSource: AudioBufferSourceNode | null = null;
+  private ambienceUsesSample = false;
+
+  private buffers = new Map<SoundKey, AudioBuffer>();
+  private missing = new Set<SoundKey>();
+  private loadStarted = false;
+  private loadPromise: Promise<void> | null = null;
+
   private muted = false;
   private unlocked = false;
   private volume = 0.85;
@@ -30,6 +56,14 @@ class SoundEngine {
     return Boolean(this.ctx && this.ctx.state === 'running');
   }
 
+  getMissingSounds(): SoundKey[] {
+    return (Object.keys(SOUND_FILES) as SoundKey[]).filter((k) => this.missing.has(k));
+  }
+
+  getLoadedSounds(): SoundKey[] {
+    return Array.from(this.buffers.keys());
+  }
+
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
@@ -44,7 +78,7 @@ class SoundEngine {
       master.connect(this.ctx.destination);
       this.masterGain = master;
 
-      // Pre-generate 1.5s white noise buffer reused by footsteps, creaks, shatters & ambience
+      // Pre-generate 1.5s white noise buffer reused for procedural fallbacks
       const len = Math.floor(this.ctx.sampleRate * 1.5);
       const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const data = buf.getChannelData(0);
@@ -53,13 +87,13 @@ class SoundEngine {
       }
       this.noiseBuffer = buf;
 
-      this.startAmbience();
+      this.startProceduralAmbience();
     }
     return this.ctx;
   }
 
-  private startAmbience(): void {
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.ambienceGain) return;
+  private startProceduralAmbience(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.ambienceSource) return;
 
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
@@ -78,6 +112,120 @@ class SoundEngine {
     gain.connect(this.masterGain);
     src.start();
     this.ambienceGain = gain;
+    this.ambienceSource = src;
+    this.ambienceUsesSample = false;
+  }
+
+  private switchToSampleAmbience(buffer: AudioBuffer): void {
+    if (!this.ctx || !this.masterGain || this.ambienceUsesSample) return;
+    const now = this.ctx.currentTime;
+
+    // Fade out procedural hum cleanly
+    if (this.ambienceGain && this.ambienceSource) {
+      const oldGain = this.ambienceGain;
+      const oldSrc = this.ambienceSource;
+      oldGain.gain.cancelScheduledValues(now);
+      oldGain.gain.setTargetAtTime(0, now, 0.25);
+      window.setTimeout(() => {
+        try {
+          oldSrc.stop();
+          oldSrc.disconnect();
+          oldGain.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 1200);
+    }
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.28, now + 0.8);
+
+    src.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(now);
+
+    this.ambienceSource = src;
+    this.ambienceGain = gain;
+    this.ambienceUsesSample = true;
+  }
+
+  private async loadSample(ctx: AudioContext, key: SoundKey, url: string): Promise<void> {
+    try {
+      const res = await fetch(url, { cache: 'force-cache' });
+      if (!res.ok) {
+        this.missing.add(key);
+        return;
+      }
+      // Guard against SPA fallback returning index.html with HTTP 200
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('application/json')) {
+        this.missing.add(key);
+        return;
+      }
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength < 64) {
+        this.missing.add(key);
+        return;
+      }
+      const decoded = await ctx.decodeAudioData(arr.slice(0));
+      this.buffers.set(key, decoded);
+      this.missing.delete(key);
+      if (key === 'ambience') {
+        this.switchToSampleAmbience(decoded);
+      }
+    } catch {
+      this.missing.add(key);
+    }
+  }
+
+  private preloadSamples(ctx: AudioContext): Promise<void> {
+    if (this.loadStarted && this.loadPromise) return this.loadPromise;
+    this.loadStarted = true;
+    const entries = Object.entries(SOUND_FILES) as Array<[SoundKey, string]>;
+    this.loadPromise = Promise.all(
+      entries.map(([key, url]) => this.loadSample(ctx, key, url)),
+    ).then(() => {});
+    return this.loadPromise;
+  }
+
+  private playBuffer(
+    key: SoundKey,
+    dest: { input: AudioNode; cleanup: () => void },
+    volume: number,
+    playbackRate = 1,
+    cleanupPaddingMs = 120,
+  ): boolean {
+    const ctx = this.ctx;
+    const buffer = this.buffers.get(key);
+    if (!ctx || !buffer || ctx.state !== 'running') return false;
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = Math.max(0.5, Math.min(2.0, playbackRate));
+
+    const gain = ctx.createGain();
+    gain.gain.value = Math.max(0, Math.min(1.5, volume));
+
+    src.connect(gain);
+    gain.connect(dest.input);
+    src.start(ctx.currentTime);
+
+    const durMs = (buffer.duration / src.playbackRate.value) * 1000 + cleanupPaddingMs;
+    src.onended = () => {
+      try {
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+    window.setTimeout(dest.cleanup, Math.min(8000, Math.max(200, durMs)));
+    return true;
   }
 
   async unlock(): Promise<boolean> {
@@ -97,6 +245,8 @@ class SoundEngine {
         src.start(0);
         this.unlocked = true;
       }
+      // Load real audio files from public/sounds/ in background without blocking interaction
+      void this.preloadSamples(ctx);
       return ctx.state === 'running';
     } catch {
       return false;
@@ -140,9 +290,19 @@ class SoundEngine {
       listener.upX.setTargetAtTime(0, now, 0.02);
       listener.upY.setTargetAtTime(1, now, 0.02);
       listener.upZ.setTargetAtTime(0, now, 0.02);
-    } else if (typeof (listener as AudioListener & { setPosition?: (...args: number[]) => void }).setPosition === 'function') {
+    } else if (
+      typeof (listener as AudioListener & { setPosition?: (...args: number[]) => void }).setPosition ===
+      'function'
+    ) {
       (listener as AudioListener & { setPosition: (x: number, y: number, z: number) => void }).setPosition(x, y, z);
-      (listener as AudioListener & { setOrientation: (...args: number[]) => void }).setOrientation(fx, fy, fz, 0, 1, 0);
+      (listener as AudioListener & { setOrientation: (...args: number[]) => void }).setOrientation(
+        fx,
+        fy,
+        fz,
+        0,
+        1,
+        0,
+      );
     }
   }
 
@@ -203,11 +363,18 @@ class SoundEngine {
 
     const dest = this.createDestination(!isLocal, x, y, z, 1.5, 18);
     if (!dest) return;
+
+    const key: SoundKey =
+      surface === 'tile' ? 'step_tile' : surface === 'stone' ? 'step_stone' : 'step_wood';
+    const sampleRate = sprint ? 1.06 + Math.random() * 0.1 : 0.9 + Math.random() * 0.14;
+    const sampleVol = (sprint ? 0.85 : 0.48) * (isLocal ? 0.78 : 1.0);
+    if (this.playBuffer(key, dest, sampleVol, sampleRate)) return;
+
     const now = ctx.currentTime;
     const vol = (sprint ? 0.34 : 0.16) * (isLocal ? 0.85 : 1.0);
     const jitter = 0.88 + Math.random() * 0.24;
 
-    // 1. Impact thud (distinct tone per surface)
+    // Procedural fallback: 1. Impact thud
     const osc = ctx.createOscillator();
     const oscGain = ctx.createGain();
     osc.type = 'triangle';
@@ -248,8 +415,9 @@ class SoundEngine {
     if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
     const dest = this.createDestination(false, 0, 0, 0);
     if (!dest) return;
-    const now = ctx.currentTime;
+    if (this.playBuffer('jump', dest, 0.55, 0.95 + Math.random() * 0.1)) return;
 
+    const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sine';
@@ -268,6 +436,9 @@ class SoundEngine {
     if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
     const dest = this.createDestination(false, 0, 0, 0);
     if (!dest) return;
+    const vSample = Math.min(0.95, 0.4 + intensity * 0.5);
+    if (this.playBuffer('land', dest, vSample, 0.92 + Math.random() * 0.14)) return;
+
     const now = ctx.currentTime;
     const v = Math.min(0.45, 0.18 + intensity * 0.25);
 
@@ -289,8 +460,9 @@ class SoundEngine {
     if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
     const dest = this.createDestination(false, 0, 0, 0);
     if (!dest) return;
-    const now = ctx.currentTime;
+    if (this.playBuffer(on ? 'flashlight_on' : 'flashlight_off', dest, 0.65, 1)) return;
 
+    const now = ctx.currentTime;
     const nSrc = ctx.createBufferSource();
     nSrc.buffer = this.noiseBuffer;
     const filter = ctx.createBiquadFilter();
@@ -311,10 +483,19 @@ class SoundEngine {
 
     const dest = this.createDestination(true, x, y, z, 2.2, 28);
     if (!dest) return;
-    const now = ctx.currentTime;
+    if (
+      this.playBuffer(
+        opening ? 'door_open' : 'door_close',
+        dest,
+        0.95,
+        0.95 + Math.random() * 0.1,
+      )
+    ) {
+      return;
+    }
 
+    const now = ctx.currentTime;
     if (opening) {
-      // 1. Metallic latch click
       const latch = ctx.createBufferSource();
       latch.buffer = this.noiseBuffer;
       const lp = ctx.createBiquadFilter();
@@ -329,7 +510,6 @@ class SoundEngine {
       lg.connect(dest.input);
       latch.start(now, 0.1, 0.06);
 
-      // 2. Eerie slow wooden hinge creak
       const creak = ctx.createOscillator();
       creak.type = 'sawtooth';
       const bp = ctx.createBiquadFilter();
@@ -356,7 +536,6 @@ class SoundEngine {
       creak.start(now + 0.04);
       creak.stop(now + 0.75);
     } else {
-      // Closing creak + heavy wooden thud
       const slam = ctx.createOscillator();
       slam.type = 'triangle';
       slam.frequency.setValueAtTime(125, now + 0.18);
@@ -385,7 +564,6 @@ class SoundEngine {
       ng.connect(dest.input);
       nSrc.start(now + 0.17, 0.3, 0.22);
 
-      // Short hinge whine leading into shut
       const whine = ctx.createOscillator();
       whine.type = 'sawtooth';
       const wbp = ctx.createBiquadFilter();
@@ -414,9 +592,18 @@ class SoundEngine {
 
     const dest = this.createDestination(true, x, y, z, 1.8, 22);
     if (!dest) return;
-    const now = ctx.currentTime;
+    if (
+      this.playBuffer(
+        entering ? 'wardrobe_open' : 'wardrobe_close',
+        dest,
+        0.9,
+        0.94 + Math.random() * 0.12,
+      )
+    ) {
+      return;
+    }
 
-    // Hollow wooden cabinet knock / slat clack
+    const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(entering ? 160 : 190, now);
@@ -452,8 +639,10 @@ class SoundEngine {
     if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
     const dest = this.createDestination(true, x, y, z, 1.8, 24);
     if (!dest) return;
-    const now = ctx.currentTime;
+    const rate = material === 'wood' ? 0.85 : material === 'glass' ? 1.12 : 1.0;
+    if (this.playBuffer('drop', dest, 0.88, rate * (0.95 + Math.random() * 0.1))) return;
 
+    const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     osc.type = 'triangle';
     const f = material === 'wood' ? 140 : material === 'ceramic' ? 360 : 480;
@@ -475,9 +664,10 @@ class SoundEngine {
     if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
     const dest = this.createDestination(true, x, y, z, 2.0, 28);
     if (!dest) return;
-    const now = ctx.currentTime;
+    const rate = material === 'glass' ? 1.05 : 0.88;
+    if (this.playBuffer('shatter', dest, 0.95, rate * (0.94 + Math.random() * 0.12))) return;
 
-    // 1. Crisp impact burst
+    const now = ctx.currentTime;
     const nSrc = ctx.createBufferSource();
     nSrc.buffer = this.noiseBuffer;
     const hp = ctx.createBiquadFilter();
@@ -491,7 +681,6 @@ class SoundEngine {
     ng.connect(dest.input);
     nSrc.start(now, Math.random() * 0.3, 0.28);
 
-    // 2. Sparkling shards tinkling down
     const shardCount = material === 'glass' ? 7 : 5;
     for (let i = 0; i < shardCount; i++) {
       const delay = 0.015 + i * 0.042 + Math.random() * 0.03;
@@ -527,17 +716,13 @@ class SoundEngine {
     const rx = Math.cos(this.listenerYaw);
     const rz = -Math.sin(this.listenerYaw);
 
-    // 1. Footstep slightly left
     this.playFootstep(lx - rx * 1.4 + fx * 1.5, 0.1, lz - rz * 1.4 + fz * 1.5, 'wood', false, false);
-    // 2. Second footstep closer right
     window.setTimeout(() => {
       this.playFootstep(lx + rx * 1.2 + fx * 1.2, 0.1, lz + rz * 1.2 + fz * 1.2, 'wood', true, false);
     }, 240);
-    // 3. Door creak ahead
     window.setTimeout(() => {
       this.playDoor(lx + fx * 2.2, ly, lz + fz * 2.2, true);
     }, 520);
-    // 4. Glass shatter slightly right so user hears all key sound types immediately
     window.setTimeout(() => {
       this.playShatter(lx + rx * 1.8 + fx * 1.6, 0.6, lz + rz * 1.8 + fz * 1.6, 'glass');
     }, 1150);

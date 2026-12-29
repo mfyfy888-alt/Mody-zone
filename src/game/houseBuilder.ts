@@ -61,6 +61,7 @@ export function buildAbandonedHouse(
   const group = new THREE.Group();
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
+  const ownedTextures: THREE.Texture[] = [];
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     geometries.push(g);
@@ -754,6 +755,119 @@ export function buildAbandonedHouse(
     group.add(pg);
   }
 
+  // 7b. Framed Portrait of Friend on North Foyer Wall (eye level, exact cropped aspect ratio)
+  const friendTex = new THREE.TextureLoader().load('/images/friend.jpg');
+  friendTex.colorSpace = THREE.SRGBColorSpace;
+  friendTex.anisotropy = isMobile ? 2 : 4;
+  friendTex.minFilter = THREE.LinearMipmapLinearFilter;
+  friendTex.magFilter = THREE.LinearFilter;
+  ownedTextures.push(friendTex);
+
+  const portraitGroup = new THREE.Group();
+  // Mounted flush on south face of wall h-c-3 (x=1.5..10.2, z=0, thick=0.36 -> inner face z=0.18)
+  portraitGroup.position.set(3.1, 1.62, 0.215);
+
+  const photoH = 1.12;
+  const photoW = photoH * (672 / 1455); // Exact aspect ratio of cropped friend.jpg (~0.517m x 1.12m)
+  const innerLip = 0.022;
+  const barW = 0.072;
+  const barD = 0.068;
+
+  // Solid wooden backing
+  const backing = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(photoW + innerLip * 2 + barW, photoH + innerLip * 2 + barW, 0.024)),
+    trimMat,
+  );
+  backing.position.z = -0.012;
+
+  // Portrait canvas (soft matte response so flashlight & lamp never wash out facial features)
+  const portraitMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: friendTex,
+      roughness: 0.78,
+      metalness: 0.02,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: friendTex,
+      emissiveIntensity: 0.08,
+    }),
+  );
+  const portraitMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(photoW, photoH)), portraitMat);
+  portraitMesh.position.z = 0.008;
+
+  // 4 thin inner antique brass liner strips around the photo edge
+  const linerTopGeo = trackGeo(new THREE.BoxGeometry(photoW + innerLip * 2, innerLip, 0.026));
+  const linerSideGeo = trackGeo(new THREE.BoxGeometry(innerLip, photoH, 0.026));
+  const linerTop = new THREE.Mesh(linerTopGeo, brassMat);
+  linerTop.position.set(0, photoH / 2 + innerLip / 2, 0.018);
+  const linerBot = new THREE.Mesh(linerTopGeo, brassMat);
+  linerBot.position.set(0, -photoH / 2 - innerLip / 2, 0.018);
+  const linerL = new THREE.Mesh(linerSideGeo, brassMat);
+  linerL.position.set(-photoW / 2 - innerLip / 2, 0, 0.018);
+  const linerR = new THREE.Mesh(linerSideGeo, brassMat);
+  linerR.position.set(photoW / 2 + innerLip / 2, 0, 0.018);
+
+  // 4 layered old aged wood outer frame bars
+  const outerW = photoW + innerLip * 2 + barW * 2;
+  const outerH = photoH + innerLip * 2;
+  const picFrameTopGeo = trackGeo(new THREE.BoxGeometry(outerW, barW, barD));
+  const picFrameSideGeo = trackGeo(new THREE.BoxGeometry(barW, outerH, barD));
+  const fTop = new THREE.Mesh(picFrameTopGeo, darkWoodMat);
+  fTop.position.set(0, outerH / 2 + barW / 2, 0.028);
+  const fBot = new THREE.Mesh(picFrameTopGeo, darkWoodMat);
+  fBot.position.set(0, -outerH / 2 - barW / 2, 0.028);
+  const fLeft = new THREE.Mesh(picFrameSideGeo, agedWoodMat);
+  fLeft.position.set(-outerW / 2 + barW / 2, 0, 0.028);
+  const fRight = new THREE.Mesh(picFrameSideGeo, agedWoodMat);
+  fRight.position.set(outerW / 2 - barW / 2, 0, 0.028);
+
+  // Classic brass picture lamp mounted above frame with soft warm glow
+  const lampY = outerH / 2 + barW + 0.095;
+  const shadeGeo = trackGeo(new THREE.CylinderGeometry(0.026, 0.036, 0.34, 12, 1, false));
+  const shade = new THREE.Mesh(shadeGeo, brassMat);
+  shade.rotation.z = Math.PI / 2;
+  shade.position.set(0, lampY, 0.16);
+
+  const armPipeGeo = trackGeo(new THREE.CylinderGeometry(0.009, 0.009, 0.18, 8));
+  const armL = new THREE.Mesh(armPipeGeo, brassMat);
+  armL.rotation.x = Math.PI / 2;
+  armL.position.set(-0.11, lampY, 0.07);
+  const armR = new THREE.Mesh(armPipeGeo, brassMat);
+  armR.rotation.x = Math.PI / 2;
+  armR.position.set(0.11, lampY, 0.07);
+
+  const lampBulbMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffdfad,
+      emissive: new THREE.Color(0xffc778),
+      emissiveIntensity: 1.5,
+      roughness: 0.25,
+    }),
+  );
+  const lampStrip = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 0.012, 0.022)), lampBulbMat);
+  lampStrip.position.set(0, lampY - 0.022, 0.155);
+
+  const pictureLight = new THREE.PointLight(0xffd7a0, 1.9, 4.4, 1.9);
+  pictureLight.position.set(0, lampY - 0.1, 0.38);
+
+  portraitGroup.add(
+    backing,
+    portraitMesh,
+    linerTop,
+    linerBot,
+    linerL,
+    linerR,
+    fTop,
+    fBot,
+    fLeft,
+    fRight,
+    shade,
+    armL,
+    armR,
+    lampStrip,
+    pictureLight,
+  );
+  group.add(portraitGroup);
+
   // 8. Dim Flickering Wall Sconces
   const sconces: SconceRig[] = [];
   const plateGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.13, 0.04, 10));
@@ -828,6 +942,7 @@ export function buildAbandonedHouse(
     dispose() {
       for (const g of geometries) g.dispose();
       for (const m of materials) m.dispose();
+      for (const t of ownedTextures) t.dispose();
     },
   };
 }

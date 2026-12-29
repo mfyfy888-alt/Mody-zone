@@ -2,6 +2,9 @@ import type { GameModeId, GameModeSelection, SoundWaveEvent } from './modes/type
 
 export const MAX_PLAYERS = 6;
 export const ROOM_CODE_LENGTH = 5;
+export const ROUND_SONG_URL = '/sounds/song.mp3';
+export const ROUND_SONG_DELAY_MS = 45_000;
+export const ROUND_SONG_DURATION_MS = 20_500;
 
 export interface PlayerSnapshot {
   id: string;
@@ -81,6 +84,7 @@ export type ServerMessage =
   | { type: 'door:updated'; doorId: string; open: boolean }
   | { type: 'wardrobe:updated'; wardrobeId: string; playerId: string | null }
   | { type: 'sound:wave'; wave: SoundWaveEvent }
+  | { type: 'round:song'; startedAt: number; url: string }
   | { type: 'rtc:offer'; fromId: string; sdp: RtcSessionDesc }
   | { type: 'rtc:answer'; fromId: string; sdp: RtcSessionDesc }
   | { type: 'rtc:ice'; fromId: string; candidate: RtcIceCandidate }

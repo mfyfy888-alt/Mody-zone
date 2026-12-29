@@ -24,6 +24,9 @@ import {
   MAX_PLAYERS,
   PLAYER_COLORS,
   ROOM_CODE_LENGTH,
+  ROUND_SONG_DELAY_MS,
+  ROUND_SONG_DURATION_MS,
+  ROUND_SONG_URL,
   type ClientMessage,
   type PlayerSnapshot,
   type RoomSnapshot,
@@ -149,6 +152,8 @@ interface ServerRoom {
   doors: Record<string, boolean>;
   wardrobesOccupied: Record<string, string>;
   dirtyTick: boolean;
+  songTriggerAt: number | null;
+  songStartedAt: number | null;
 }
 
 function randomInt(max: number): number {
@@ -392,6 +397,17 @@ export class GameRoom extends DurableObject<Env> {
   private runTick(): void {
     const now = Date.now();
     for (const room of this.rooms.values()) {
+      // Trigger synchronized mid-round song once for everyone in the room
+      if (
+        room.phase === 'exploring' &&
+        room.songTriggerAt !== null &&
+        now >= room.songTriggerAt
+      ) {
+        room.songTriggerAt = null;
+        room.songStartedAt = now;
+        this.broadcast(room, { type: 'round:song', startedAt: now, url: ROUND_SONG_URL });
+      }
+
       if (room.phase !== 'exploring' && !room.dirtyTick) continue;
 
       let anyChanged = room.dirtyTick;
@@ -561,6 +577,8 @@ export class GameRoom extends DurableObject<Env> {
         doors: createInitialDoors(),
         wardrobesOccupied: {},
         dirtyTick: false,
+        songTriggerAt: null,
+        songStartedAt: null,
       };
 
       if (this.reservedCode === code) {
@@ -629,6 +647,9 @@ export class GameRoom extends DurableObject<Env> {
       this.clientRoomMap.set(ws, { roomCode: code, playerId });
       this.startTickLoop();
       this.sendJson(ws, { type: 'room:joined', selfId: playerId, snapshot: toRoomSnapshot(room) });
+      if (room.songStartedAt !== null && now - room.songStartedAt < ROUND_SONG_DURATION_MS) {
+        this.sendJson(ws, { type: 'round:song', startedAt: room.songStartedAt, url: ROUND_SONG_URL });
+      }
       this.broadcast(room, { type: 'player:joined', player: toPlayerSnapshot(player) }, playerId);
       return;
     }
@@ -664,6 +685,8 @@ export class GameRoom extends DurableObject<Env> {
         if (room.hostId === player.id && room.phase !== 'exploring') {
           room.activeMode = resolveModeSelection(room.modeSelection);
           room.phase = 'exploring';
+          room.songTriggerAt = Date.now() + ROUND_SONG_DELAY_MS;
+          room.songStartedAt = null;
           this.persistRoomMeta(room);
           this.broadcast(room, { type: 'room:state', snapshot: toRoomSnapshot(room) });
         }

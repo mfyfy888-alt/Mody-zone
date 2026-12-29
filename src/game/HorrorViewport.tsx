@@ -98,8 +98,13 @@ interface HorrorViewportProps {
 
 const _camForward = new THREE.Vector3();
 const _targetPos = new THREE.Vector3();
-const INTERP_DELAY_MS = 100; // Render remote players 100ms behind server stream for silk-smooth motion
-const SEND_INTERVAL_MS = 1000 / 30; // 30 Hz input rate
+const FIXED_DT = 1 / 30; // Exact lockstep with server TICK_DT (30 Hz) for 1:1 deterministic reconciliation
+const SEND_INTERVAL_MS = FIXED_DT * 1000;
+const BASE_INTERP_DELAY_MS = 90;
+const MIN_INTERP_DELAY_MS = 75;
+const MAX_INTERP_DELAY_MS = 165;
+const MAX_EXTRAPOLATION_MS = 110;
+const SNAPSHOT_RETENTION_MS = 1400;
 
 function detectSoftwareGl(): boolean {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -135,6 +140,7 @@ interface RemoteEntry {
   pitch: number;
   walkPhase: number;
   lastStepHalfCycle: number;
+  wasVisible: boolean;
   // CrossFade blend weights (sum naturally via smooth exponential damping)
   idleW: number;
   walkW: number;
@@ -270,6 +276,9 @@ export function HorrorViewport({
       sprinting: false,
     };
 
+    // Previous tick kinematics for silky sub-frame interpolation (60/120/144 Hz)
+    const prevKin = { x: 0, y: 0, z: 9.6 };
+
     // Exponentially damped visual correction offsets (zero rubber-band snaps!)
     let errX = 0;
     let errY = 0;
@@ -294,18 +303,20 @@ export function HorrorViewport({
     let lastDragY = 0;
     const prevWardrobesOccupied = new Map<string, boolean>();
 
-    // Input buffer for 30Hz send & server reconciliation
+    // Fixed-timestep accumulator & input buffer for 30Hz deterministic prediction + reconciliation
     let seq = 0;
     let pendingInputs: PendingInput[] = [];
-    let sendAccum = 0;
-    let pendingMoveX = 0;
-    let pendingMoveZ = 0;
-    let pendingSprint = false;
-    let queuedJumpForSend = false;
-    let localJumpPulse = false;
+    let physAccum = 0;
+    let queuedJumpForStep = false;
     let lastReconciledVersion = 0;
     let lastSpawnedSelfId: string | null = null;
     let prevHiding = false;
+
+    // Adaptive interpolation delay tracks snapshot arrival jitter
+    let lastSnapshotSeenAt = 0;
+    let lastSnapshotServerTime = 0;
+    let jitterEstimateMs = 12;
+    let interpDelayMs = BASE_INTERP_DELAY_MS;
 
     let bobTime = 0;
     let bobWeight = 0;
@@ -504,8 +515,7 @@ export function HorrorViewport({
     };
 
     const triggerJump = () => {
-      queuedJumpForSend = true;
-      localJumpPulse = true;
+      queuedJumpForStep = true;
     };
 
     const addLookDelta = (dx: number, dy: number, sensitivity = 0.0024) => {
@@ -554,9 +564,10 @@ export function HorrorViewport({
 
     // Perform smooth server reconciliation by replaying unacked inputs on top of server snapshot
     const reconcileWithServer = (serverSnap: PlayerSnapshot, openDoors: Record<string, boolean>) => {
-      const prevVisualX = kin.x + errX;
-      const prevVisualY = kin.y + errY;
-      const prevVisualZ = kin.z + errZ;
+      const curAlpha = THREE.MathUtils.clamp(physAccum / FIXED_DT, 0, 1);
+      const prevVisualX = prevKin.x + (kin.x - prevKin.x) * curAlpha + errX;
+      const prevVisualY = prevKin.y + (kin.y - prevKin.y) * curAlpha + errY;
+      const prevVisualZ = prevKin.z + (kin.z - prevKin.z) * curAlpha + errZ;
 
       // Drop acknowledged inputs
       pendingInputs = pendingInputs.filter((inp) => inp.seq > serverSnap.lastSeq);
@@ -605,11 +616,14 @@ export function HorrorViewport({
         kin.vy = sim.vy;
         kin.vz = sim.vz;
         kin.grounded = sim.grounded;
+        prevKin.x = sim.x;
+        prevKin.y = sim.y;
+        prevKin.z = sim.z;
         errX = 0;
         errY = 0;
         errZ = 0;
-      } else if (dist > 0.04 || Math.abs(diffY) > 0.08) {
-        // Smooth reconciliation: keep visual position continuous and decay offset exponentially
+      } else if (dist > 0.015 || Math.abs(diffY) > 0.03) {
+        // Smooth reconciliation: keep rendered position continuous and decay tiny error offset exponentially
         kin.x = sim.x;
         kin.y = sim.y;
         kin.z = sim.z;
@@ -617,9 +631,12 @@ export function HorrorViewport({
         kin.vy = sim.vy;
         kin.vz = sim.vz;
         kin.grounded = sim.grounded;
-        errX = prevVisualX - kin.x;
-        errY = prevVisualY - kin.y;
-        errZ = prevVisualZ - kin.z;
+        prevKin.x += diffX;
+        prevKin.y += diffY;
+        prevKin.z += diffZ;
+        errX = prevVisualX - (prevKin.x + (kin.x - prevKin.x) * curAlpha);
+        errY = prevVisualY - (prevKin.y + (kin.y - prevKin.y) * curAlpha);
+        errZ = prevVisualZ - (prevKin.z + (kin.z - prevKin.z) * curAlpha);
       }
     };
 
@@ -692,32 +709,104 @@ export function HorrorViewport({
       renderer.setSize(w, h);
     };
 
+    const onOrientationResize = () => {
+      window.setTimeout(onResize, 120);
+      window.setTimeout(onResize, 320);
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onOrientationResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    document.addEventListener('fullscreenchange', onOrientationResize);
+    document.addEventListener('webkitfullscreenchange', onOrientationResize);
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
     renderer.domElement.addEventListener('mousedown', onMouseDown);
     document.addEventListener('pointerlockchange', onPointerLockChange);
 
-    // Sample interpolated remote player state from snapshot buffer
+    // Sample interpolated (or gently extrapolated) remote player states from timestamped snapshot buffer
     const sampleRemotePlayers = (nowPerf: number): Map<string, PlayerSnapshot> => {
       const result = new Map<string, PlayerSnapshot>();
       const state = syncRef.current;
       const buf = state.snapshotBuffer;
 
-      if (buf.length < 2) {
+      if (buf.length === 0) {
         for (const p of state.players) {
           if (p.id !== state.selfId) result.set(p.id, p);
         }
         return result;
       }
 
-      const renderTime = nowPerf + state.serverTimeOffset - INTERP_DELAY_MS;
-      let s0 = buf[0];
-      let s1 = buf[buf.length - 1];
+      // Measure arrival jitter against expected server spacing whenever a fresh snapshot arrives
+      const newest = buf[buf.length - 1];
+      if (newest.serverTime !== lastSnapshotServerTime) {
+        if (lastSnapshotSeenAt > 0) {
+          const arrivalDt = nowPerf - lastSnapshotSeenAt;
+          const serverDt = newest.serverTime - lastSnapshotServerTime;
+          if (serverDt > 0 && serverDt < 250) {
+            const jitter = Math.abs(arrivalDt - serverDt);
+            jitterEstimateMs = jitterEstimateMs * 0.85 + jitter * 0.15;
+            const targetDelay = THREE.MathUtils.clamp(
+              SEND_INTERVAL_MS * 2.2 + jitterEstimateMs * 1.4,
+              MIN_INTERP_DELAY_MS,
+              MAX_INTERP_DELAY_MS,
+            );
+            interpDelayMs = interpDelayMs * 0.9 + targetDelay * 0.1;
+          }
+        }
+        lastSnapshotSeenAt = nowPerf;
+        lastSnapshotServerTime = newest.serverTime;
+      }
 
+      // Prune stale snapshots so buffer stays tight and fast
+      while (buf.length > 2 && newest.serverTime - buf[0].serverTime > SNAPSHOT_RETENTION_MS) {
+        buf.shift();
+      }
+
+      if (buf.length === 1) {
+        for (const p of buf[0].players) {
+          if (p.id !== state.selfId) result.set(p.id, p);
+        }
+        return result;
+      }
+
+      const renderTime = nowPerf + state.serverTimeOffset - interpDelayMs;
+      const oldest = buf[0];
+
+      // 1) Behind oldest buffered snapshot -> clamp cleanly to oldest (never cross-span the whole buffer)
+      if (renderTime <= oldest.serverTime) {
+        for (const p of oldest.players) {
+          if (p.id !== state.selfId) result.set(p.id, p);
+        }
+        return result;
+      }
+
+      // 2) Ahead of newest snapshot -> short clamped dead-reckoning extrapolation for zero micro-freezes
+      if (renderTime >= newest.serverTime) {
+        const extraSec = Math.min(MAX_EXTRAPOLATION_MS, renderTime - newest.serverTime) / 1000;
+        const damp = Math.exp(-3.5 * extraSec);
+        for (const p of newest.players) {
+          if (p.id === state.selfId) continue;
+          if (p.hidingInWardrobeId || extraSec <= 0.001) {
+            result.set(p.id, p);
+            continue;
+          }
+          result.set(p.id, {
+            ...p,
+            x: p.x + p.vx * extraSec * damp,
+            y: Math.max(0, p.y + p.vy * extraSec * damp),
+            z: p.z + p.vz * extraSec * damp,
+          });
+        }
+        return result;
+      }
+
+      // 3) Inside buffered window -> exact bracketing pair linear/angle interpolation
+      let s0 = oldest;
+      let s1 = buf[1];
       for (let i = 0; i < buf.length - 1; i++) {
         if (buf[i].serverTime <= renderTime && buf[i + 1].serverTime >= renderTime) {
           s0 = buf[i];
@@ -727,8 +816,7 @@ export function HorrorViewport({
       }
 
       const span = Math.max(1, s1.serverTime - s0.serverTime);
-      const rawAlpha = (renderTime - s0.serverTime) / span;
-      const alpha = Math.max(0, Math.min(1, rawAlpha));
+      const alpha = Math.max(0, Math.min(1, (renderTime - s0.serverTime) / span));
 
       const map0 = new Map<string, PlayerSnapshot>();
       for (const p of s0.players) map0.set(p.id, p);
@@ -736,7 +824,12 @@ export function HorrorViewport({
       for (const p1 of s1.players) {
         if (p1.id === state.selfId) continue;
         const p0 = map0.get(p1.id);
-        if (!p0) {
+        if (!p0 || p0.hidingInWardrobeId !== p1.hidingInWardrobeId) {
+          result.set(p1.id, p1);
+          continue;
+        }
+        // Guard against teleport jumps (e.g. respawn or wardrobe exit)
+        if (Math.hypot(p1.x - p0.x, p1.z - p0.z) > 2.4) {
           result.set(p1.id, p1);
           continue;
         }
@@ -852,6 +945,10 @@ export function HorrorViewport({
 
         if (self && self.id !== lastSpawnedSelfId) {
           lastSpawnedSelfId = self.id;
+          seq = 0;
+          lastReconciledVersion = state.latestServerSelfVersion;
+          physAccum = 0;
+          queuedJumpForStep = false;
           kin.x = self.x;
           kin.y = self.y;
           kin.z = self.z;
@@ -859,6 +956,9 @@ export function HorrorViewport({
           kin.vy = 0;
           kin.vz = 0;
           kin.grounded = true;
+          prevKin.x = self.x;
+          prevKin.y = self.y;
+          prevKin.z = self.z;
           camX = self.x;
           camY = PLAYER_EYE_HEIGHT;
           camZ = self.z;
@@ -873,6 +973,10 @@ export function HorrorViewport({
         }
 
         const isHiding = Boolean(self?.hidingInWardrobeId);
+        let renderX = kin.x;
+        let renderY = kin.y;
+        let renderZ = kin.z;
+
         if (isHiding && self?.hidingInWardrobeId) {
           const w = WARDROBES.find((it) => it.id === self.hidingInWardrobeId);
           if (w) {
@@ -881,6 +985,8 @@ export function HorrorViewport({
               localYaw = w.facingYaw;
               localPitch = 0;
               pendingInputs = [];
+              physAccum = 0;
+              queuedJumpForStep = false;
             }
             kin.x = THREE.MathUtils.damp(kin.x, inside.x, 14, dt);
             kin.z = THREE.MathUtils.damp(kin.z, inside.z, 14, dt);
@@ -888,12 +994,18 @@ export function HorrorViewport({
             kin.vx = 0;
             kin.vy = 0;
             kin.vz = 0;
+            prevKin.x = kin.x;
+            prevKin.y = kin.y;
+            prevKin.z = kin.z;
             errX = errY = errZ = 0;
           }
+          renderX = kin.x;
+          renderY = kin.y;
+          renderZ = kin.z;
           prevHiding = true;
-          sendAccum += dt * 1000;
-          if (sendAccum >= SEND_INTERVAL_MS) {
-            sendAccum = 0;
+          physAccum = Math.min(physAccum + dt, FIXED_DT * 2);
+          while (physAccum >= FIXED_DT) {
+            physAccum -= FIXED_DT;
             seq += 1;
             callbacksRef.current.onSendInput({
               seq,
@@ -903,7 +1015,7 @@ export function HorrorViewport({
               pitch: localPitch,
               sprint: false,
               jump: false,
-              dt: SEND_INTERVAL_MS / 1000,
+              dt: FIXED_DT,
             });
           }
         } else if (self) {
@@ -915,10 +1027,21 @@ export function HorrorViewport({
             kin.vy = 0;
             kin.vz = 0;
             kin.grounded = true;
+            prevKin.x = self.x;
+            prevKin.y = self.y;
+            prevKin.z = self.z;
             localYaw = self.yaw;
             pendingInputs = [];
+            physAccum = 0;
+            queuedJumpForStep = false;
             errX = errY = errZ = 0;
             prevHiding = false;
+          }
+
+          // Reconcile first against any newly arrived authoritative server snapshot
+          if (state.latestServerSelf && state.latestServerSelfVersion !== lastReconciledVersion) {
+            lastReconciledVersion = state.latestServerSelfVersion;
+            reconcileWithServer(state.latestServerSelf, state.doors);
           }
 
           // Gather latest input
@@ -937,34 +1060,60 @@ export function HorrorViewport({
           const sprint =
             keys.has('ShiftLeft') ||
             keys.has('ShiftRight') ||
-            inputBridgeRef.current.sprint ||
-            Math.hypot(inputBridgeRef.current.joyX, inputBridgeRef.current.joyY) > 0.85;
+            inputBridgeRef.current.sprint;
 
-          pendingMoveX = moveX;
-          pendingMoveZ = moveZ;
-          pendingSprint = sprint;
+          // Deterministic fixed-timestep (30 Hz) prediction & send in exact lockstep with server
+          // Cap accumulator to avoid bursting server simBudget after tab switch/lag spike
+          physAccum = Math.min(physAccum + dt, FIXED_DT * 3);
 
-          // Fixed 30 Hz input packet send + prediction step buffer
-          sendAccum += dt * 1000;
-          const stepDt = SEND_INTERVAL_MS / 1000;
+          while (physAccum >= FIXED_DT) {
+            physAccum -= FIXED_DT;
+            prevKin.x = kin.x;
+            prevKin.y = kin.y;
+            prevKin.z = kin.z;
 
-          while (sendAccum >= SEND_INTERVAL_MS) {
-            sendAccum -= SEND_INTERVAL_MS;
             seq += 1;
-            const jumpNow = queuedJumpForSend;
-            queuedJumpForSend = false;
+            const jumpNow = queuedJumpForStep;
+            queuedJumpForStep = false;
 
             const packet: PendingInput = {
               seq,
-              moveX: pendingMoveX,
-              moveZ: pendingMoveZ,
+              moveX,
+              moveZ,
               yaw: localYaw,
-              sprint: pendingSprint,
+              sprint,
               jump: jumpNow,
-              dt: stepDt,
+              dt: FIXED_DT,
             };
             pendingInputs.push(packet);
             if (pendingInputs.length > 60) pendingInputs.shift();
+
+            const prevVy = kin.vy;
+            const jumped = stepPlayerPhysics(
+              kin,
+              {
+                moveX: packet.moveX,
+                moveZ: packet.moveZ,
+                yaw: packet.yaw,
+                sprint: packet.sprint,
+                jumpPressed: packet.jump,
+              },
+              FIXED_DT,
+              state.doors,
+            );
+            if (jumped) {
+              soundEngine.playJump();
+            }
+
+            if (!wasGrounded && kin.grounded) {
+              if (prevVy < -2.2) {
+                landingDipVel = Math.max(-1.6, prevVy * 0.16);
+              }
+              if (prevVy < -1.8) {
+                soundEngine.playLand(Math.min(1, Math.abs(prevVy) / 7));
+              }
+            }
+            wasGrounded = kin.grounded;
 
             callbacksRef.current.onSendInput({
               seq: packet.seq,
@@ -978,50 +1127,20 @@ export function HorrorViewport({
             });
           }
 
-          // Reconcile smoothly when a new authoritative server snapshot arrives
-          if (state.latestServerSelf && state.latestServerSelfVersion !== lastReconciledVersion) {
-            lastReconciledVersion = state.latestServerSelfVersion;
-            reconcileWithServer(state.latestServerSelf, state.doors);
-          }
-
-          // Immediate per-frame client-side prediction (butter-smooth at 60/120 Hz!)
-          const prevVy = kin.vy;
-          const jumped = stepPlayerPhysics(
-            kin,
-            {
-              moveX,
-              moveZ,
-              yaw: localYaw,
-              sprint,
-              jumpPressed: localJumpPulse,
-            },
-            dt,
-            state.doors,
-          );
-          localJumpPulse = false;
-          if (jumped) {
-            soundEngine.playJump();
-          }
-
-          // Subtle camera dip + land thud on landing
-          if (!wasGrounded && kin.grounded) {
-            if (prevVy < -2.2) {
-              landingDipVel = Math.max(-1.6, prevVy * 0.16);
-            }
-            if (prevVy < -1.8) {
-              soundEngine.playLand(Math.min(1, Math.abs(prevVy) / 7));
-            }
-          }
-          wasGrounded = kin.grounded;
+          // Sub-frame interpolation between prevKin and kin (silky 60/120/144 Hz!)
+          const alpha = THREE.MathUtils.clamp(physAccum / FIXED_DT, 0, 1);
+          renderX = prevKin.x + (kin.x - prevKin.x) * alpha;
+          renderY = prevKin.y + (kin.y - prevKin.y) * alpha;
+          renderZ = prevKin.z + (kin.z - prevKin.z) * alpha;
 
           // Decay reconciliation error offset smoothly (zero snaps!)
-          const errDecay = Math.exp(-14 * dt);
+          const errDecay = Math.exp(-16 * dt);
           errX *= errDecay;
           errY *= errDecay;
           errZ *= errDecay;
-          if (Math.abs(errX) < 0.002) errX = 0;
-          if (Math.abs(errY) < 0.002) errY = 0;
-          if (Math.abs(errZ) < 0.002) errZ = 0;
+          if (Math.abs(errX) < 0.0015) errX = 0;
+          if (Math.abs(errY) < 0.0015) errY = 0;
+          if (Math.abs(errZ) < 0.0015) errZ = 0;
 
           // Smooth head-bob blend weight (idle -> walk -> sprint)
           const horizSpeed = Math.hypot(kin.vx, kin.vz);
@@ -1033,10 +1152,10 @@ export function HorrorViewport({
             if (stepCycle > lastLocalStepCycle) {
               lastLocalStepCycle = stepCycle;
               soundEngine.playFootstep(
-                kin.x,
+                renderX,
                 0.05,
-                kin.z,
-                getFloorTypeAt(kin.x, kin.z),
+                renderZ,
+                getFloorTypeAt(renderX, renderZ),
                 kin.sprinting,
                 true,
               );
@@ -1056,14 +1175,10 @@ export function HorrorViewport({
         landingDipVel *= Math.exp(-12 * dt);
         landingDip += landingDipVel * dt;
 
-        const targetEyeX = kin.x + errX;
-        const targetEyeY = (isHiding ? 1.56 : PLAYER_EYE_HEIGHT + kin.y + errY) + landingDip;
-        const targetEyeZ = kin.z + errZ;
-
-        // Smooth camera follow damping (silky without sluggishness)
-        camX = THREE.MathUtils.damp(camX, targetEyeX, 24, dt);
-        camY = THREE.MathUtils.damp(camY, targetEyeY, 22, dt);
-        camZ = THREE.MathUtils.damp(camZ, targetEyeZ, 24, dt);
+        // Directly follow sub-frame interpolated position + decayed reconciliation offset (crisp, zero lag!)
+        camX = renderX + errX;
+        camY = (isHiding ? 1.56 : PLAYER_EYE_HEIGHT + renderY + errY) + landingDip;
+        camZ = renderZ + errZ;
 
         const bobY = isHiding ? 0 : Math.sin(bobTime) * 0.038 * bobWeight;
         const bobX = isHiding ? 0 : Math.cos(bobTime * 0.5) * 0.016 * bobWeight;
@@ -1226,6 +1341,7 @@ export function HorrorViewport({
             pitch: p.pitch,
             walkPhase: 0,
             lastStepHalfCycle: 0,
+            wasVisible: !p.hidingInWardrobeId,
             idleW: 1,
             walkW: 0,
             runW: 0,
@@ -1236,12 +1352,26 @@ export function HorrorViewport({
 
         const visible = !p.hidingInWardrobeId;
         entry.rig.group.visible = visible;
-        if (!visible) continue;
+        if (!visible) {
+          entry.wasVisible = false;
+          continue;
+        }
 
-        entry.x = THREE.MathUtils.damp(entry.x, p.x, 18, dt);
-        entry.y = THREE.MathUtils.damp(entry.y, p.y, 18, dt);
-        entry.z = THREE.MathUtils.damp(entry.z, p.z, 18, dt);
-        entry.pitch = THREE.MathUtils.damp(entry.pitch, p.pitch, 12, dt);
+        // Snap cleanly when emerging from wardrobe or after large teleport; otherwise crisp follow on top of exact snapshot interpolation
+        const jumpDist = Math.hypot(p.x - entry.x, p.z - entry.z);
+        if (!entry.wasVisible || jumpDist > 2.4) {
+          entry.x = p.x;
+          entry.y = p.y;
+          entry.z = p.z;
+          entry.bodyYaw = p.yaw;
+          entry.pitch = p.pitch;
+        } else {
+          entry.x = THREE.MathUtils.damp(entry.x, p.x, 30, dt);
+          entry.y = THREE.MathUtils.damp(entry.y, p.y, 30, dt);
+          entry.z = THREE.MathUtils.damp(entry.z, p.z, 30, dt);
+          entry.pitch = THREE.MathUtils.damp(entry.pitch, p.pitch, 16, dt);
+        }
+        entry.wasVisible = true;
 
         // Smooth body turn toward walking direction (or look yaw when standing still)
         const speed = Math.hypot(p.vx, p.vz);
@@ -1328,6 +1458,10 @@ export function HorrorViewport({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onOrientationResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      document.removeEventListener('fullscreenchange', onOrientationResize);
+      document.removeEventListener('webkitfullscreenchange', onOrientationResize);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
       renderer.domElement.removeEventListener('mousedown', onMouseDown);

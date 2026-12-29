@@ -14,7 +14,9 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Music,
   Smartphone,
+  VolumeX,
 } from 'lucide-react';
 import { MobileControls } from './components/MobileControls';
 import { ModyZoneLogo } from './components/ModyZoneLogo';
@@ -83,9 +85,16 @@ export default function App() {
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [showMobileControls, setShowMobileControls] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPortrait, setIsPortrait] = useState(false);
+  const [dismissRotateHint, setDismissRotateHint] = useState(false);
+  const [songMuted, setSongMuted] = useState(false);
+  const [songPlaying, setSongPlaying] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
   const rejoiningRef = useRef(false);
+  const songAudioRef = useRef<HTMLAudioElement | null>(null);
+  const songMutedRef = useRef(false);
+  const pendingSongRef = useRef<{ startedAt: number; url: string } | null>(null);
 
   const socketRef = useRef<GameSocket | null>(null);
   const voiceRef = useRef<VoiceChatManager | null>(null);
@@ -122,9 +131,58 @@ export default function App() {
     setIsTouchDevice(coarse);
     if (coarse) setShowMobileControls(true);
 
+    const playSyncedSong = (startedAt: number, url: string) => {
+      const audio = songAudioRef.current;
+      if (!audio) return;
+      const estServerNow =
+        syncRef.current.serverTimeOffset !== 0
+          ? performance.now() + syncRef.current.serverTimeOffset
+          : Date.now();
+      const offsetSec = Math.max(0, (estServerNow - startedAt) / 1000);
+      if (offsetSec >= 19.6) {
+        pendingSongRef.current = null;
+        setSongPlaying(false);
+        return;
+      }
+      if (!audio.src.endsWith(url)) {
+        audio.src = url;
+      }
+      audio.volume = 0.24;
+      audio.muted = songMutedRef.current;
+      const startAtOffset = () => {
+        try {
+          if (Math.abs(audio.currentTime - offsetSec) > 0.35) {
+            audio.currentTime = offsetSec;
+          }
+        } catch {
+          // ignore seek errors before metadata loads
+        }
+        const p = audio.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            pendingSongRef.current = null;
+            setSongPlaying(true);
+          }).catch(() => {
+            // Autoplay blocked until next user gesture; keep pending so next tap plays synced
+            pendingSongRef.current = { startedAt, url };
+          });
+        }
+      };
+      if (audio.readyState >= 1) {
+        startAtOffset();
+      } else {
+        audio.addEventListener('loadedmetadata', startAtOffset, { once: true });
+        audio.load();
+      }
+    };
+
     const unlockOnce = () => {
       void soundEngine.unlock();
       voiceRef.current?.unlockPlayback();
+      const pending = pendingSongRef.current;
+      if (pending) {
+        playSyncedSong(pending.startedAt, pending.url);
+      }
       window.removeEventListener('pointerdown', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
     };
@@ -135,14 +193,24 @@ export default function App() {
       const doc = document as Document & { webkitFullscreenElement?: Element | null };
       setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
     };
+    const syncOrientation = () => {
+      const portrait = window.innerHeight > window.innerWidth;
+      setIsPortrait(portrait);
+      if (!portrait) setDismissRotateHint(false);
+    };
+    syncOrientation();
     document.addEventListener('fullscreenchange', syncFullscreen);
     document.addEventListener('webkitfullscreenchange', syncFullscreen);
+    window.addEventListener('resize', syncOrientation);
+    window.addEventListener('orientationchange', syncOrientation);
 
     return () => {
       window.removeEventListener('pointerdown', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
       document.removeEventListener('fullscreenchange', syncFullscreen);
       document.removeEventListener('webkitfullscreenchange', syncFullscreen);
+      window.removeEventListener('resize', syncOrientation);
+      window.removeEventListener('orientationchange', syncOrientation);
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -236,6 +304,48 @@ export default function App() {
           const pending = syncRef.current.pendingSoundWaves;
           pending.push(msg.wave);
           if (pending.length > 32) pending.shift();
+          break;
+        }
+
+        case 'round:song': {
+          const audio = songAudioRef.current;
+          if (!audio) break;
+          const estServerNow =
+            syncRef.current.serverTimeOffset !== 0
+              ? performance.now() + syncRef.current.serverTimeOffset
+              : Date.now();
+          const offsetSec = Math.max(0, (estServerNow - msg.startedAt) / 1000);
+          if (offsetSec >= 19.6) break;
+          pendingSongRef.current = { startedAt: msg.startedAt, url: msg.url };
+          if (!audio.src.endsWith(msg.url)) {
+            audio.src = msg.url;
+          }
+          audio.volume = 0.24;
+          audio.muted = songMutedRef.current;
+          const startPlay = () => {
+            try {
+              if (Math.abs(audio.currentTime - offsetSec) > 0.35) {
+                audio.currentTime = offsetSec;
+              }
+            } catch {
+              // ignore seek errors before metadata
+            }
+            const p = audio.play();
+            if (p && typeof p.then === 'function') {
+              p.then(() => {
+                pendingSongRef.current = null;
+                setSongPlaying(true);
+              }).catch(() => {
+                // Will retry on next user gesture
+              });
+            }
+          };
+          if (audio.readyState >= 1) {
+            startPlay();
+          } else {
+            audio.addEventListener('loadedmetadata', startPlay, { once: true });
+            audio.load();
+          }
           break;
         }
 
@@ -477,6 +587,18 @@ export default function App() {
     });
   };
 
+  const handleToggleSongMute = () => {
+    setSongMuted((prev) => {
+      const next = !prev;
+      songMutedRef.current = next;
+      const audio = songAudioRef.current;
+      if (audio) {
+        audio.muted = next;
+      }
+      return next;
+    });
+  };
+
   const handleToggleBlindPreview = () => {
     setBlindVisionPreview((prev) => {
       const next = !prev;
@@ -489,6 +611,17 @@ export default function App() {
     if (document.pointerLockElement) {
       document.exitPointerLock?.();
     }
+    const songAudio = songAudioRef.current;
+    if (songAudio) {
+      songAudio.pause();
+      try {
+        songAudio.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    }
+    pendingSongRef.current = null;
+    setSongPlaying(false);
     voiceRef.current?.disableMic();
     voiceRef.current?.leaveRoom();
     setMicOn(false);
@@ -563,7 +696,49 @@ export default function App() {
   const isHost = Boolean(selfId && selfId === hostId);
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#09090b] text-stone-100">
+    <div
+      className="relative h-dvh w-dvw overflow-hidden bg-[#09090b] text-stone-100"
+      onPointerDown={() => {
+        const pending = pendingSongRef.current;
+        const audio = songAudioRef.current;
+        if (pending && audio) {
+          const estServerNow =
+            syncRef.current.serverTimeOffset !== 0
+              ? performance.now() + syncRef.current.serverTimeOffset
+              : Date.now();
+          const offsetSec = Math.max(0, (estServerNow - pending.startedAt) / 1000);
+          if (offsetSec < 19.6) {
+            audio.volume = 0.24;
+            audio.muted = songMutedRef.current;
+            try {
+              audio.currentTime = offsetSec;
+            } catch {
+              // ignore
+            }
+            void audio
+              .play()
+              .then(() => {
+                pendingSongRef.current = null;
+                setSongPlaying(true);
+              })
+              .catch(() => {});
+          } else {
+            pendingSongRef.current = null;
+          }
+        }
+      }}
+    >
+      {/* Hidden preloaded audio element for synchronized mid-round song */}
+      <audio
+        ref={songAudioRef}
+        src="/sounds/song.mp3"
+        preload="auto"
+        onEnded={() => {
+          pendingSongRef.current = null;
+          setSongPlaying(false);
+        }}
+        className="hidden"
+      />
       {/* Live 3D Abandoned House Viewport */}
       <HorrorViewport
         syncRef={syncRef}
@@ -669,10 +844,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleToggleFullscreen}
-                className="flex h-7 w-7 items-center justify-center border border-stone-700/80 bg-[#141418] text-stone-300 transition-colors hover:border-amber-500/60 hover:text-amber-100"
+                className="touch-btn flex h-9 items-center gap-1.5 border border-stone-700/80 bg-[#141418] px-3 text-xs text-stone-200 transition-colors hover:border-amber-500/60 hover:text-amber-100"
                 title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة بالعرض'}
               >
                 {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                <span>{isFullscreen ? 'إنهاء' : 'ملء الشاشة'}</span>
               </button>
             </div>
           </div>
@@ -874,12 +1050,19 @@ export default function App() {
             </div>
           )}
 
-          {/* Top minimal unboxed HUD bar */}
-          <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-4 px-4 py-3 text-xs sm:px-6 sm:text-sm">
-            <div className="flex flex-wrap items-center gap-2 text-stone-200 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+          {/* Top minimal unboxed HUD bar (safe-area aware for notched landscape phones) */}
+          <header
+            className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-2 py-2.5 text-xs sm:gap-4 sm:py-3 sm:text-sm"
+            style={{
+              paddingTop: 'max(0.6rem, env(safe-area-inset-top))',
+              paddingLeft: 'max(0.85rem, env(safe-area-inset-left))',
+              paddingRight: 'max(0.85rem, env(safe-area-inset-right))',
+            }}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-stone-200 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
               <span className="font-bold text-stone-100 whitespace-nowrap">{hud.roomName}</span>
-              <span className="text-stone-500" aria-hidden="true">·</span>
-              <span className="text-xs text-amber-200/90 whitespace-nowrap">
+              <span className="hidden text-stone-500 sm:inline" aria-hidden="true">·</span>
+              <span className="hidden text-xs text-amber-200/90 whitespace-nowrap sm:inline">
                 {getModeDefinition(activeMode).nameAr}
               </span>
               <span className="text-stone-500" aria-hidden="true">·</span>
@@ -890,8 +1073,8 @@ export default function App() {
               <span className="font-mono-code text-xs text-stone-300 tabular-nums">
                 {players.length}/{MAX_PLAYERS}
               </span>
-              <span className="text-stone-500" aria-hidden="true">·</span>
-              <span className="font-mono-code text-xs text-stone-300 tabular-nums" dir="ltr">
+              <span className="hidden text-stone-500 sm:inline" aria-hidden="true">·</span>
+              <span className="hidden font-mono-code text-xs text-stone-300 tabular-nums sm:inline" dir="ltr">
                 {hud.fps} FPS
               </span>
               {pingMs !== null && (
@@ -922,11 +1105,11 @@ export default function App() {
               })}
             </div>
 
-            <div className="pointer-events-auto flex items-center gap-2">
+            <div className="pointer-events-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 onClick={handleToggleMic}
-                className={`relative flex h-9 items-center gap-1.5 overflow-hidden border px-2.5 text-xs transition-colors ${
+                className={`touch-btn relative flex h-10 min-w-10 items-center justify-center gap-1.5 overflow-hidden border px-2.5 text-xs transition-colors sm:h-9 ${
                   micOn
                     ? 'border-sky-400/60 bg-sky-950/75 text-sky-100'
                     : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-sky-500/50'
@@ -943,36 +1126,55 @@ export default function App() {
                     }}
                   />
                 )}
-                {micOn ? <Mic className="relative h-3.5 w-3.5" /> : <MicOff className="relative h-3.5 w-3.5" />}
+                {micOn ? <Mic className="relative h-4 w-4 sm:h-3.5 sm:w-3.5" /> : <MicOff className="relative h-4 w-4 sm:h-3.5 sm:w-3.5" />}
                 <span className="relative hidden sm:inline whitespace-nowrap">مايك</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleToggleDeafen}
-                className={`flex h-9 items-center gap-1.5 border px-2.5 text-xs transition-colors ${
+                className={`touch-btn flex h-10 min-w-10 items-center justify-center gap-1.5 border px-2.5 text-xs transition-colors sm:h-9 ${
                   deafened
                     ? 'border-red-500/65 bg-red-950/75 text-red-100'
                     : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-amber-500/55'
                 }`}
                 title={deafened ? 'شغّل سماع صوت الصحاب' : 'اكتم صوت الصحاب بس'}
               >
-                {deafened ? <HeadphoneOff className="h-3.5 w-3.5" /> : <Headphones className="h-3.5 w-3.5" />}
+                {deafened ? <HeadphoneOff className="h-4 w-4 sm:h-3.5 sm:w-3.5" /> : <Headphones className="h-4 w-4 sm:h-3.5 sm:w-3.5" />}
                 <span className="hidden sm:inline whitespace-nowrap">سماعة</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleSongMute}
+                className={`touch-btn flex h-10 min-w-10 items-center justify-center gap-1.5 border px-2.5 text-xs transition-colors sm:h-9 ${
+                  songMuted
+                    ? 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-500 hover:border-stone-500'
+                    : songPlaying
+                      ? 'border-amber-400/70 bg-amber-950/75 text-amber-100'
+                      : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-amber-500/55'
+                }`}
+                title={songMuted ? 'شغّل الأغنية' : 'كتم الأغنية'}
+              >
+                {songMuted ? (
+                  <VolumeX className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+                ) : (
+                  <Music className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+                )}
               </button>
 
               {getModeDefinition(activeMode).blindVisionEnabled && (
                 <button
                   type="button"
                   onClick={handleToggleBlindPreview}
-                  className={`flex h-9 items-center gap-1.5 border px-2.5 text-xs transition-colors ${
+                  className={`touch-btn flex h-10 min-w-10 items-center justify-center gap-1.5 border px-2.5 text-xs transition-colors sm:h-9 ${
                     blindVisionPreview
                       ? 'border-red-500/65 bg-red-950/80 text-red-100'
                       : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-red-500/50'
                   }`}
                   title="معاينة شاشة الوحش الأعمى وموجات الصوت"
                 >
-                  {blindVisionPreview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  {blindVisionPreview ? <EyeOff className="h-4 w-4 sm:h-3.5 sm:w-3.5" /> : <Eye className="h-4 w-4 sm:h-3.5 sm:w-3.5" />}
                   <span className="hidden sm:inline whitespace-nowrap">رؤية أعمى</span>
                 </button>
               )}
@@ -1016,52 +1218,76 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleToggleFullscreen}
-                className={`flex h-9 items-center justify-center border px-2.5 text-xs transition-colors ${
+                className={`touch-btn flex h-10 min-w-10 items-center justify-center border px-2.5 text-xs transition-colors sm:h-9 ${
                   isFullscreen
                     ? 'border-amber-500/50 bg-amber-950/70 text-amber-100'
                     : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300 hover:border-amber-500/60'
                 }`}
                 title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة وقفل بالعرض'}
               >
-                {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                {isFullscreen ? <Minimize2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" /> : <Maximize2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" />}
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowMobileControls((v) => !v)}
-                className={`flex h-9 items-center justify-center border px-2.5 text-xs transition-colors ${
+                className={`touch-btn flex h-10 min-w-10 items-center justify-center border px-2.5 text-xs transition-colors sm:h-9 ${
                   showMobileControls
                     ? 'border-amber-500/50 bg-amber-950/70 text-amber-100'
                     : 'border-stone-700/70 bg-[#0b0c0e]/80 text-stone-300'
                 }`}
                 title="إظهار/إخفاء جويستيك الموبايل"
               >
-                <Smartphone className="h-3.5 w-3.5" />
+                <Smartphone className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
               </button>
 
               <button
                 type="button"
                 onClick={handleLeaveRoom}
-                className="flex h-9 items-center gap-1.5 border border-stone-700/70 bg-[#0b0c0e]/80 px-2.5 text-xs text-stone-300 transition-colors hover:border-red-500/60 hover:text-red-200"
+                className="touch-btn flex h-10 min-w-10 items-center justify-center gap-1.5 border border-stone-700/70 bg-[#0b0c0e]/80 px-2.5 text-xs text-stone-300 transition-colors hover:border-red-500/60 hover:text-red-200 sm:h-9"
                 title="خروج من الأوضة"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <LogOut className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                 <span className="hidden sm:inline whitespace-nowrap">خروج</span>
               </button>
             </div>
           </header>
+
+          {/* Subtle non-blocking rotate-to-landscape hint on portrait mobile phones */}
+          {isTouchDevice && isPortrait && !dismissRotateHint && (
+            <div className="fixed inset-x-4 top-16 z-30 flex items-center justify-between gap-2 border border-amber-500/55 bg-[#161108]/92 px-3 py-2 text-xs text-amber-100 shadow-lg">
+              <span>لأفضل تحكم، لف الموبايل بالعرض</span>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleFullscreen}
+                  className="touch-btn bg-amber-700 px-2.5 py-1 text-[11px] font-bold text-stone-50"
+                >
+                  ملء الشاشة
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissRotateHint(true)}
+                  className="touch-btn px-1.5 py-1 text-stone-400 hover:text-stone-200"
+                  aria-label="إخفاء"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Subtle center reticle dot */}
           <div className="pointer-events-none fixed left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2">
             <div className="h-1.5 w-1.5 rounded-full bg-stone-100/55 ring-1 ring-black/60" />
           </div>
 
-          {/* Interact prompt near doors / wardrobes */}
-          {hud.prompt && (
+          {/* Interact prompt near doors / wardrobes (hidden when MobileControls already shows right-thumb Interact button) */}
+          {hud.prompt && !showMobileControls && (
             <button
               type="button"
               onClick={() => inputBridgeRef.current.triggerInteract()}
-              className="fixed bottom-24 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5 border border-amber-500/55 bg-[#120f0b]/88 px-4 py-2 text-sm text-amber-50 transition-transform active:scale-95 sm:bottom-16"
+              className="fixed bottom-16 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5 border border-amber-500/55 bg-[#120f0b]/88 px-4 py-2 text-sm text-amber-50 transition-transform active:scale-95"
             >
               <span className="font-mono-code border border-amber-400/50 px-1.5 py-0.5 text-xs text-amber-200">
                 E
