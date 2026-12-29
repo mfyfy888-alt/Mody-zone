@@ -126,6 +126,20 @@ export interface PlayerSnapshot {
   emoteUntil?: number;
   isSeeker?: boolean;
   found?: boolean;
+  caught?: boolean;
+}
+
+export type MonsterStateId = 'patrol' | 'alert' | 'chase' | 'catching' | 'stunned';
+
+export interface MonsterSnapshot {
+  x: number;
+  z: number;
+  yaw: number;
+  state: MonsterStateId;
+  speed: number;
+  targetX: number;
+  targetZ: number;
+  active: boolean;
 }
 
 export interface RoomSnapshot {
@@ -136,6 +150,8 @@ export interface RoomSnapshot {
   modeSelection: GameModeSelection;
   activeMode: GameModeId;
   toolsEnabled: boolean;
+  monsterEnabled: boolean;
+  monster: MonsterSnapshot | null;
   blackout: boolean;
   players: PlayerSnapshot[];
   doors: Record<string, boolean>; // true = open
@@ -175,6 +191,7 @@ export type ClientMessage =
   | { type: 'room:setMode'; mode: GameModeSelection }
   | { type: 'room:setMap'; mapId: MapId }
   | { type: 'room:setToolsEnabled'; enabled: boolean }
+  | { type: 'room:setMonsterEnabled'; enabled: boolean }
   | { type: 'player:setTool'; tool: DefenseToolId }
   | { type: 'room:start' }
   | { type: 'room:restart' }
@@ -219,10 +236,13 @@ export type ServerMessage =
   | { type: 'room:modeUpdated'; modeSelection: GameModeSelection; activeMode: GameModeId }
   | { type: 'room:mapUpdated'; mapId: MapId }
   | { type: 'room:toolsEnabledUpdated'; enabled: boolean }
+  | { type: 'room:monsterEnabledUpdated'; enabled: boolean }
   | { type: 'room:blackout'; blackout: boolean }
   | { type: 'room:notice'; text: string }
   | { type: 'room:ended'; summary: EndRoundSummary }
-  | { type: 'world:tick'; t: number; players: PlayerSnapshot[] }
+  | { type: 'world:tick'; t: number; players: PlayerSnapshot[]; monster?: MonsterSnapshot | null }
+  | { type: 'monster:alert'; x: number; z: number }
+  | { type: 'monster:catch'; playerId: string; x: number; z: number }
   | { type: 'door:updated'; doorId: string; open: boolean }
   | { type: 'wardrobe:updated'; wardrobeId: string; playerId: string | null }
   | { type: 'prop:broken'; propId: string; x: number; y: number; z: number; material: 'glass' | 'ceramic' }

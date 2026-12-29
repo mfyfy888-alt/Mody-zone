@@ -47,6 +47,7 @@ export class GameSocket {
   private closedManually = false;
   private activeSession: RoomSession | null = null;
   private pendingRejoin = false;
+  private pendingRoomAction: ClientMessage | null = null;
 
   constructor(
     onMessage: (msg: ServerMessage) => void,
@@ -103,8 +104,17 @@ export class GameSocket {
       if (this.ws !== ws) return;
       this.onStatus('connected');
 
+      // Prefer explicit user tap action (create/join) over auto-rejoin
+      if (this.pendingRoomAction) {
+        const msg = this.pendingRoomAction;
+        this.pendingRoomAction = null;
+        this.pendingRejoin = false;
+        ws.send(JSON.stringify(msg));
+        return;
+      }
+
       // Auto-rejoin previous room with the same name after a drop or reload
-      if (this.pendingRejoin && this.activeSession) {
+      if (this.pendingRejoin && this.activeSession && this.activeSession.code) {
         const { code, name } = this.activeSession;
         this.pendingRejoin = false;
         ws.send(JSON.stringify({ type: 'room:join', code, name }));
@@ -126,7 +136,7 @@ export class GameSocket {
       this.ws = null;
       this.onStatus('disconnected');
       if (!this.closedManually) {
-        if (this.activeSession) {
+        if (this.activeSession && this.activeSession.code) {
           this.pendingRejoin = true;
         }
         this.reconnectTimer = window.setTimeout(() => this.connect(), 1200);
@@ -142,7 +152,14 @@ export class GameSocket {
     const clean = name.trim() || 'لاعب';
     this.activeSession = { code: '', name: clean };
     this.pendingRejoin = false;
-    this.send({ type: 'room:create', name: clean, tool });
+    const msg: ClientMessage = { type: 'room:create', name: clean, tool };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.pendingRoomAction = null;
+      this.ws.send(JSON.stringify(msg));
+    } else {
+      this.pendingRoomAction = msg;
+      this.connect();
+    }
   }
 
   joinRoom(rawCode: string, name: string, tool?: DefenseToolId): void {
@@ -150,10 +167,18 @@ export class GameSocket {
     const clean = name.trim() || 'لاعب';
     this.setActiveSession(code, clean);
     this.pendingRejoin = false;
-    this.send({ type: 'room:join', code, name: clean, tool });
+    const msg: ClientMessage = { type: 'room:join', code, name: clean, tool };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.pendingRoomAction = null;
+      this.ws.send(JSON.stringify(msg));
+    } else {
+      this.pendingRoomAction = msg;
+      this.connect();
+    }
   }
 
   leaveRoom(): void {
+    this.pendingRoomAction = null;
     this.clearActiveSession();
     this.send({ type: 'room:leave' });
   }

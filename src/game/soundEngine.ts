@@ -1153,6 +1153,112 @@ class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.75);
   }
+
+  /** Eerie non-bloody dissonant scream + low thump when الزحّاف catches a player */
+  playCrawlerScream(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+
+    const oscA = ctx.createOscillator();
+    oscA.type = 'sawtooth';
+    oscA.frequency.setValueAtTime(520, now);
+    oscA.frequency.exponentialRampToValueAtTime(140, now + 0.95);
+
+    const oscB = ctx.createOscillator();
+    oscB.type = 'square';
+    oscB.frequency.setValueAtTime(735, now);
+    oscB.frequency.exponentialRampToValueAtTime(210, now + 0.95);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1150, now);
+    filter.frequency.exponentialRampToValueAtTime(420, now + 0.95);
+    filter.Q.value = 2.4;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.42, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.05);
+
+    oscA.connect(filter);
+    oscB.connect(filter);
+    filter.connect(g);
+    g.connect(this.masterGain);
+
+    // Sub-bass impact
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(92, now);
+    sub.frequency.exponentialRampToValueAtTime(28, now + 0.55);
+    const subG = ctx.createGain();
+    subG.gain.setValueAtTime(0.45, now);
+    subG.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+    sub.connect(subG);
+    subG.connect(this.masterGain);
+
+    oscA.start(now);
+    oscB.start(now);
+    sub.start(now);
+    oscA.stop(now + 1.08);
+    oscB.stop(now + 1.08);
+    sub.stop(now + 0.65);
+  }
+
+  /** Twitchy bone-snap / low intake sound when الزحّاف hears a loud noise and pauses */
+  playCrawlerAlert(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 2.5, 22);
+    if (!dest) return;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(125, now);
+    osc.frequency.exponentialRampToValueAtTime(64, now + 0.35);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 520;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.32, now + 0.05);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+
+    osc.connect(filter);
+    filter.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 0.45);
+    window.setTimeout(dest.cleanup, 650);
+  }
+
+  /** Soft creepy spatial knuckle/limb crawl tap */
+  playCrawlerStep(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 1.5, 16);
+    if (!dest) return;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(110 + Math.random() * 45, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + 0.065);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.18, now + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+
+    osc.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 0.085);
+    window.setTimeout(dest.cleanup, 260);
+  }
 }
 
 export const soundEngine = new SoundEngine();

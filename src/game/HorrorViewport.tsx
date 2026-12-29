@@ -23,10 +23,12 @@ import {
   type EmoteId,
   type GeneratorState,
   type KeyState,
+  type MonsterSnapshot,
   type PlayerSnapshot,
   type ToolPickupState,
 } from '../shared/protocol';
 import type { PuzzlePublicState } from '../shared/puzzles';
+import { createCrawlerMonster } from './crawlerModel';
 import { createPlayerAvatar, type RemotePlayerRig } from './houseBuilder';
 import { soundEngine } from './soundEngine';
 import { createHouseTextures } from './textures';
@@ -93,6 +95,9 @@ export interface WorldSyncState {
   mapId: MapId;
   activeMode: GameModeId;
   toolsEnabled: boolean;
+  monsterEnabled: boolean;
+  monster: MonsterSnapshot | null;
+  monsterScareUntil: number;
   blackout: boolean;
   blindVisionPreview: boolean;
   selfId: string | null;
@@ -497,6 +502,20 @@ export function HorrorViewport({
 
     const keys = new Set<string>();
     const remoteRigs = new Map<string, RemoteEntry>();
+
+    // Procedural "الزحّاف" (The Crawler) — zero external 3D files, lightweight mobile geometry
+    const crawler = createCrawlerMonster(isMobile);
+    crawler.root.visible = false;
+    crawler.setLastStrideStep(() => {
+      if (crawler.root.visible) {
+        soundEngine.playCrawlerStep(crawler.root.position.x, 0.25, crawler.root.position.z);
+      }
+    });
+    scene.add(crawler.root);
+    let crawlerX = 0;
+    let crawlerZ = -6;
+    let crawlerYaw = 0;
+    let crawlerInitialized = false;
 
     // Shared geometries for expanding 3D sonar sound waves (zero per-wave geometry allocation)
     const waveRingGeo = new THREE.RingGeometry(0.84, 1.0, 32);
@@ -1384,11 +1403,55 @@ export function HorrorViewport({
         }
 
         const isHiding = Boolean(self?.hidingInWardrobeId);
+        const isCaught = Boolean(self?.caught);
+        const inJumpScare = state.monsterScareUntil > Date.now();
         let renderX = kin.x;
         let renderY = kin.y;
         let renderZ = kin.z;
 
-        if (isHiding && self?.hidingInWardrobeId) {
+        if (isCaught && !inJumpScare) {
+          // Spectate camera: smoothly follow first surviving teammate, or slowly orbit house/Crawler
+          const targetMate = state.players.find((p) => p.id !== state.selfId && !p.caught);
+          if (targetMate) {
+            const backX = Math.sin(targetMate.yaw) * 2.1;
+            const backZ = Math.cos(targetMate.yaw) * 2.1;
+            camX = THREE.MathUtils.damp(camX, targetMate.x + backX, 6, dt);
+            camY = THREE.MathUtils.damp(camY, 2.05, 6, dt);
+            camZ = THREE.MathUtils.damp(camZ, targetMate.z + backZ, 6, dt);
+            camera.position.set(camX, camY, camZ);
+            camera.lookAt(targetMate.x, 1.35, targetMate.z);
+          } else {
+            const orbitX = Math.sin(elapsed * 0.45) * 4.5 + crawlerX;
+            const orbitZ = Math.cos(elapsed * 0.45) * 4.5 + crawlerZ;
+            camX = THREE.MathUtils.damp(camX, orbitX, 4, dt);
+            camY = THREE.MathUtils.damp(camY, 2.3, 4, dt);
+            camZ = THREE.MathUtils.damp(camZ, orbitZ, 4, dt);
+            camera.position.set(camX, camY, camZ);
+            camera.lookAt(crawlerX, 1.0, crawlerZ);
+          }
+          flashlight.intensity = 8;
+          flashlight.position.copy(camera.position);
+          camera.getWorldDirection(_camForward);
+          flashlight.target.position.copy(camera.position).addScaledVector(_camForward, 8);
+          selfBounce.position.copy(camera.position);
+          selfBounce.intensity = 0.7;
+          curPrompt = null;
+          emitHudIfChanged();
+        } else if (isCaught && inJumpScare) {
+          // Hold camera steady while standing Crawler jumps in front of face screaming!
+          const shakeX = (Math.random() - 0.5) * 0.06;
+          const shakeY = (Math.random() - 0.5) * 0.06;
+          camera.position.set(camX + shakeX, camY + shakeY, camZ);
+          camera.rotation.set(0.06, localYaw, (Math.random() - 0.5) * 0.08, 'YXZ');
+          flashlight.position.copy(camera.position);
+          _camForward.set(0, 0, -1).applyEuler(camera.rotation);
+          flashlight.target.position.copy(camera.position).addScaledVector(_camForward, 4);
+          flashlight.intensity = 28;
+          selfBounce.position.copy(camera.position);
+          selfBounce.intensity = 1.6;
+          curPrompt = null;
+          emitHudIfChanged();
+        } else if (isHiding && self?.hidingInWardrobeId) {
           const w = activeMap.wardrobes.find((it) => it.id === self.hidingInWardrobeId);
           if (w) {
             const inside = getWardrobeInsidePosition(w);
@@ -1663,80 +1726,83 @@ export function HorrorViewport({
           }
         }
 
-        camera.position.set(
-          camX + Math.cos(localYaw) * bobX,
-          camY + bobY + slipDip,
-          camZ - Math.sin(localYaw) * bobX,
-        );
-        camera.rotation.set(localPitch, localYaw, slipRoll, 'YXZ');
+        // Skip normal camera/flashlight override when caught (already handled by spectate/jumpscare branches)
+        if (!isCaught) {
+          camera.position.set(
+            camX + Math.cos(localYaw) * bobX,
+            camY + bobY + slipDip,
+            camZ - Math.sin(localYaw) * bobX,
+          );
+          camera.rotation.set(localPitch, localYaw, slipRoll, 'YXZ');
 
-        // Smooth handheld flashlight follow
-        const modeDef = getModeDefinition(state.activeMode);
-        const blindActive = modeDef.blindVisionEnabled && state.blindVisionPreview;
-        const fogExp = scene.fog as THREE.FogExp2;
-        const targetFog = blindActive
-          ? modeDef.blindVisionFogDensity
-          : state.blackout
-            ? 0.145
-            : activeMap.atmosphere.fogDensity;
-        const targetExposure = blindActive ? modeDef.blindVisionExposure : state.blackout ? 0.55 : 1.08;
-        const targetHemi = blindActive ? 0.05 : state.blackout ? 0.08 : activeMap.atmosphere.hemiIntensity;
+          // Smooth handheld flashlight follow
+          const modeDef = getModeDefinition(state.activeMode);
+          const blindActive = modeDef.blindVisionEnabled && state.blindVisionPreview;
+          const fogExp = scene.fog as THREE.FogExp2;
+          const targetFog = blindActive
+            ? modeDef.blindVisionFogDensity
+            : state.blackout
+              ? 0.145
+              : activeMap.atmosphere.fogDensity;
+          const targetExposure = blindActive ? modeDef.blindVisionExposure : state.blackout ? 0.55 : 1.08;
+          const targetHemi = blindActive ? 0.05 : state.blackout ? 0.08 : activeMap.atmosphere.hemiIntensity;
 
-        fogExp.density = THREE.MathUtils.damp(fogExp.density, targetFog, 6, dt);
-        renderer.toneMappingExposure = THREE.MathUtils.damp(
-          renderer.toneMappingExposure,
-          targetExposure,
-          6,
-          dt,
-        );
-        hemi.intensity = THREE.MathUtils.damp(hemi.intensity, targetHemi, 6, dt);
+          fogExp.density = THREE.MathUtils.damp(fogExp.density, targetFog, 6, dt);
+          renderer.toneMappingExposure = THREE.MathUtils.damp(
+            renderer.toneMappingExposure,
+            targetExposure,
+            6,
+            dt,
+          );
+          hemi.intensity = THREE.MathUtils.damp(hemi.intensity, targetHemi, 6, dt);
 
-        // Battery drain while ON, slow recharge while OFF or hiding
-        if (flashlightOn && !isHiding && !blindActive) {
-          batteryLevel = Math.max(0, batteryLevel - 2.6 * dt);
-          batteryRechargeDelay = 0.7;
-          if (batteryLevel <= 0) {
-            batteryLevel = 0;
-            flashlightOn = false;
-            soundEngine.playFlashlightClick(false);
-            callbacksRef.current.onToggleFlashlight(false);
+          // Battery drain while ON, slow recharge while OFF or hiding
+          if (flashlightOn && !isHiding && !blindActive) {
+            batteryLevel = Math.max(0, batteryLevel - 2.6 * dt);
+            batteryRechargeDelay = 0.7;
+            if (batteryLevel <= 0) {
+              batteryLevel = 0;
+              flashlightOn = false;
+              soundEngine.playFlashlightClick(false);
+              callbacksRef.current.onToggleFlashlight(false);
+            }
+          } else if (batteryLevel < 100) {
+            if (batteryRechargeDelay > 0) {
+              batteryRechargeDelay = Math.max(0, batteryRechargeDelay - dt);
+            } else {
+              batteryLevel = Math.min(100, batteryLevel + 1.5 * dt);
+            }
           }
-        } else if (batteryLevel < 100) {
-          if (batteryRechargeDelay > 0) {
-            batteryRechargeDelay = Math.max(0, batteryRechargeDelay - dt);
-          } else {
-            batteryLevel = Math.min(100, batteryLevel + 1.5 * dt);
+
+          // Realistic low-battery flicker below 22%
+          let batteryFlicker = 1;
+          if (flashlightOn && !isHiding && !blindActive && batteryLevel < 22) {
+            const lowFactor = 1 - batteryLevel / 22;
+            const wave = Math.sin(elapsed * 34) * Math.sin(elapsed * 19 + 1.3);
+            batteryFlicker = wave > 0.65 - lowFactor * 0.35 ? 0.25 : 1;
           }
+
+          _camForward.set(0, 0, -1).applyEuler(camera.rotation);
+          _targetPos.copy(camera.position).addScaledVector(_camForward, 10);
+          flashPos.lerp(camera.position, Math.min(1, dt * 18));
+          flashTarget.lerp(_targetPos, Math.min(1, dt * 15));
+          flashlight.position.copy(flashPos);
+          flashlight.target.position.copy(flashTarget);
+          flashlight.intensity = blindActive ? 0 : flashlightOn && !isHiding ? 20 * batteryFlicker : 0;
+          selfBounce.position.copy(camera.position);
+          selfBounce.intensity = blindActive ? 0.06 : isHiding ? 0.35 : flashlightOn ? 1.05 * batteryFlicker : 0.45;
+
+          soundEngine.updateListener(
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            localYaw,
+            localPitch,
+          );
+
+          curPrompt = computeNearestPrompt();
+          emitHudIfChanged();
         }
-
-        // Realistic low-battery flicker below 22%
-        let batteryFlicker = 1;
-        if (flashlightOn && !isHiding && !blindActive && batteryLevel < 22) {
-          const lowFactor = 1 - batteryLevel / 22;
-          const wave = Math.sin(elapsed * 34) * Math.sin(elapsed * 19 + 1.3);
-          batteryFlicker = wave > 0.65 - lowFactor * 0.35 ? 0.25 : 1;
-        }
-
-        _camForward.set(0, 0, -1).applyEuler(camera.rotation);
-        _targetPos.copy(camera.position).addScaledVector(_camForward, 10);
-        flashPos.lerp(camera.position, Math.min(1, dt * 18));
-        flashTarget.lerp(_targetPos, Math.min(1, dt * 15));
-        flashlight.position.copy(flashPos);
-        flashlight.target.position.copy(flashTarget);
-        flashlight.intensity = blindActive ? 0 : flashlightOn && !isHiding ? 20 * batteryFlicker : 0;
-        selfBounce.position.copy(camera.position);
-        selfBounce.intensity = blindActive ? 0.06 : isHiding ? 0.35 : flashlightOn ? 1.05 * batteryFlicker : 0.45;
-
-        soundEngine.updateListener(
-          camera.position.x,
-          camera.position.y,
-          camera.position.z,
-          localYaw,
-          localPitch,
-        );
-
-        curPrompt = computeNearestPrompt();
-        emitHudIfChanged();
       } else {
         // Atmospheric flythrough on Home / Lobby (normal clear visibility)
         const fogExp = scene.fog as THREE.FogExp2;
@@ -1945,6 +2011,38 @@ export function HorrorViewport({
         }
       }
 
+      // 5b. Update procedural "الزحّاف" (The Crawler) monster rig
+      const mState = state.monster;
+      const inLocalJumpScare = state.phase === 'exploring' && state.monsterScareUntil > Date.now();
+      if (inLocalJumpScare) {
+        crawler.root.visible = true;
+        // Stand tall right in front of the caught player's face!
+        _camForward.set(0, 0, -1).applyEuler(camera.rotation);
+        const fx = camera.position.x + _camForward.x * 0.92;
+        const fz = camera.position.z + _camForward.z * 0.92;
+        crawler.root.position.set(fx, -0.35, fz);
+        crawler.root.rotation.y = Math.atan2(camera.position.x - fx, camera.position.z - fz);
+        crawler.update(dt, elapsed, 'catching', 0, true);
+      } else if (state.phase === 'exploring' && mState && mState.active) {
+        crawler.root.visible = true;
+        if (!crawlerInitialized || Math.hypot(mState.x - crawlerX, mState.z - crawlerZ) > 3.5) {
+          crawlerX = mState.x;
+          crawlerZ = mState.z;
+          crawlerYaw = mState.yaw;
+          crawlerInitialized = true;
+        } else {
+          crawlerX = THREE.MathUtils.damp(crawlerX, mState.x, 14, dt);
+          crawlerZ = THREE.MathUtils.damp(crawlerZ, mState.z, 14, dt);
+          crawlerYaw += angleDiff(mState.yaw, crawlerYaw) * Math.min(1, dt * 12);
+        }
+        crawler.root.position.set(crawlerX, 0, crawlerZ);
+        crawler.root.rotation.y = crawlerYaw;
+        crawler.update(dt, elapsed, mState.state, mState.speed, false);
+      } else {
+        crawler.root.visible = false;
+        crawlerInitialized = false;
+      }
+
       renderer.render(scene, camera);
 
       if (isSoftwareGl) {
@@ -1999,6 +2097,8 @@ export function HorrorViewport({
       waveRingGeo.dispose();
       waveCoreGeo.dispose();
 
+      scene.remove(crawler.root);
+      crawler.dispose();
       house.dispose();
       textures.dispose();
       renderer.dispose();

@@ -87,6 +87,7 @@ export default function App() {
   });
   const [joinCode, setJoinCode] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [creatingRoom, setCreatingRoom] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const [selfId, setSelfId] = useState<string | null>(null);
@@ -100,6 +101,7 @@ export default function App() {
   const [activeMode, setActiveMode] = useState<GameModeId>('classic');
   const [mapId, setMapId] = useState<MapId>('house');
   const [toolsEnabled, setToolsEnabled] = useState(true);
+  const [monsterEnabled, setMonsterEnabled] = useState(true);
   const [selectedTool, setSelectedTool] = useState<DefenseToolId>(() => {
     try {
       const saved = localStorage.getItem('mody_zone_tool');
@@ -144,6 +146,7 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const mirrorTimerRef = useRef<number | null>(null);
+  const createTimerRef = useRef<number | null>(null);
   const rejoiningRef = useRef(false);
   const songAudioRef = useRef<HTMLAudioElement | null>(null);
   const songMutedRef = useRef(false);
@@ -156,6 +159,9 @@ export default function App() {
     mapId: 'house',
     activeMode: 'classic',
     toolsEnabled: true,
+    monsterEnabled: true,
+    monster: null,
+    monsterScareUntil: 0,
     blackout: false,
     blindVisionPreview: false,
     selfId: null,
@@ -286,6 +292,9 @@ export default function App() {
       if (mirrorTimerRef.current !== null) {
         window.clearTimeout(mirrorTimerRef.current);
       }
+      if (createTimerRef.current !== null) {
+        window.clearTimeout(createTimerRef.current);
+      }
     };
   }, []);
 
@@ -318,6 +327,9 @@ export default function App() {
     syncRef.current.mapId = snapshot.mapId;
     syncRef.current.activeMode = snapshot.activeMode;
     syncRef.current.toolsEnabled = snapshot.toolsEnabled;
+    syncRef.current.monsterEnabled = snapshot.monsterEnabled;
+    syncRef.current.monster = snapshot.monster;
+    syncRef.current.monsterScareUntil = 0;
     syncRef.current.blackout = snapshot.blackout;
     syncRef.current.players = snapshot.players;
     syncRef.current.doors = { ...snapshot.doors };
@@ -346,6 +358,7 @@ export default function App() {
 
     setMapId(snapshot.mapId);
     setToolsEnabled(snapshot.toolsEnabled);
+    setMonsterEnabled(snapshot.monsterEnabled);
     setBlackout(snapshot.blackout);
     setKeysCollected(snapshot.keysCollected);
     setKeysRequired(snapshot.keysRequired);
@@ -378,6 +391,11 @@ export default function App() {
     const handleMessage = (msg: ServerMessage) => {
       switch (msg.type) {
         case 'error':
+          if (createTimerRef.current !== null) {
+            window.clearTimeout(createTimerRef.current);
+            createTimerRef.current = null;
+          }
+          setCreatingRoom(false);
           setErrorMsg(msg.message);
           if (rejoiningRef.current && msg.message.includes('غير موجود')) {
             rejoiningRef.current = false;
@@ -391,6 +409,11 @@ export default function App() {
           break;
 
         case 'room:joined': {
+          if (createTimerRef.current !== null) {
+            window.clearTimeout(createTimerRef.current);
+            createTimerRef.current = null;
+          }
+          setCreatingRoom(false);
           setErrorMsg(null);
           const myPlayer = msg.snapshot.players.find((p) => p.id === msg.selfId);
           if (myPlayer) {
@@ -434,6 +457,25 @@ export default function App() {
         case 'room:toolsEnabledUpdated':
           setToolsEnabled(msg.enabled);
           syncRef.current.toolsEnabled = msg.enabled;
+          break;
+
+        case 'room:monsterEnabledUpdated':
+          setMonsterEnabled(msg.enabled);
+          syncRef.current.monsterEnabled = msg.enabled;
+          break;
+
+        case 'monster:alert':
+          soundEngine.playCrawlerAlert(msg.x, 1.0, msg.z);
+          break;
+
+        case 'monster:catch':
+          if (msg.playerId === syncRef.current.selfId) {
+            syncRef.current.monsterScareUntil = Date.now() + 1850;
+            soundEngine.playCrawlerScream();
+            if (document.pointerLockElement) document.exitPointerLock?.();
+          } else {
+            soundEngine.playCrawlerAlert(msg.x, 1.2, msg.z);
+          }
           break;
 
         case 'room:blackout':
@@ -540,6 +582,9 @@ export default function App() {
         case 'world:tick': {
           const nowPerf = performance.now();
           syncRef.current.players = msg.players;
+          if (msg.monster !== undefined) {
+            syncRef.current.monster = msg.monster;
+          }
 
           // Update authoritative self snapshot for reconciliation
           const myId = syncRef.current.selfId;
@@ -793,12 +838,25 @@ export default function App() {
     socketRef.current?.send({ type: 'room:setToolsEnabled', enabled: !toolsEnabled });
   };
 
+  const handleToggleMonsterEnabled = () => {
+    socketRef.current?.send({ type: 'room:setMonsterEnabled', enabled: !monsterEnabled });
+  };
+
   const handleCreateRoom = () => {
     void soundEngine.unlock();
     setErrorMsg(null);
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
-    void socketRef.current?.createRoom(name, selectedTool);
+    setCreatingRoom(true);
+    if (createTimerRef.current !== null) {
+      window.clearTimeout(createTimerRef.current);
+    }
+    createTimerRef.current = window.setTimeout(() => {
+      createTimerRef.current = null;
+      setCreatingRoom(false);
+      setErrorMsg('تعذر الاتصال بالسيرفر، تأكد من النت وجرّب تاني.');
+    }, 8000);
+    socketRef.current?.createRoom(name, selectedTool);
   };
 
   const handleJoinRoom = (e?: React.FormEvent) => {
@@ -810,9 +868,14 @@ export default function App() {
       setErrorMsg('اكتب كود الأوضة الأول.');
       return;
     }
+    if (createTimerRef.current !== null) {
+      window.clearTimeout(createTimerRef.current);
+      createTimerRef.current = null;
+    }
+    setCreatingRoom(false);
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
-    void socketRef.current?.joinRoom(code, name, selectedTool);
+    socketRef.current?.joinRoom(code, name, selectedTool);
   };
 
   const handleStartExplore = () => {
@@ -922,6 +985,11 @@ export default function App() {
   };
 
   const handleLeaveRoom = () => {
+    if (createTimerRef.current !== null) {
+      window.clearTimeout(createTimerRef.current);
+      createTimerRef.current = null;
+    }
+    setCreatingRoom(false);
     if (document.pointerLockElement) {
       document.exitPointerLock?.();
     }
@@ -948,6 +1016,9 @@ export default function App() {
       mapId: 'house',
       activeMode: 'classic',
       toolsEnabled: true,
+      monsterEnabled: true,
+      monster: null,
+      monsterScareUntil: 0,
       blackout: false,
       blindVisionPreview: false,
       selfId: null,
@@ -1204,8 +1275,8 @@ export default function App() {
 
       {/* HOME SCREEN */}
       {screen === 'home' && (
-        <div className="fixed inset-0 z-20 flex flex-col items-center justify-center bg-black/45 px-4">
-          <div className="w-full max-w-md border border-stone-700/60 bg-[#0d0d10]/88 p-7 shadow-2xl">
+        <div className="touch-scroll fixed inset-0 z-20 flex flex-col items-center overflow-y-auto bg-black/45 px-4 py-4">
+          <div className="my-auto w-full max-w-md border border-stone-700/60 bg-[#0d0d10]/88 p-5 shadow-2xl sm:p-7">
             <div className="mb-5 text-center">
               <ModyZoneLogo />
               <p className="mt-2 text-sm text-stone-400">
@@ -1242,7 +1313,7 @@ export default function App() {
                         key={tool.id}
                         type="button"
                         onClick={() => handleSelectTool(tool.id)}
-                        className={`flex flex-col items-center gap-0.5 border px-2 py-2 text-center text-xs transition-colors ${
+                        className={`touch-btn flex flex-col items-center gap-0.5 border px-2 py-2 text-center text-xs transition-colors ${
                           active
                             ? 'border-amber-500/80 bg-amber-950/70 text-amber-50'
                             : 'border-stone-700/80 bg-[#141418] text-stone-300 hover:border-stone-500'
@@ -1262,11 +1333,11 @@ export default function App() {
 
               <button
                 type="button"
-                disabled={connStatus !== 'connected'}
+                disabled={creatingRoom}
                 onClick={handleCreateRoom}
-                className="w-full bg-amber-700 py-3 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600 disabled:cursor-not-allowed disabled:opacity-50"
+                className="touch-btn w-full bg-amber-700 py-3 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600 active:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                إنشاء أوضة جديدة
+                {creatingRoom ? 'جاري الاتصال وإنشاء الأوضة...' : 'إنشاء أوضة جديدة'}
               </button>
 
               <div className="flex items-center gap-3 py-1 text-xs text-stone-500">
@@ -1287,8 +1358,7 @@ export default function App() {
                 />
                 <button
                   type="submit"
-                  disabled={connStatus !== 'connected'}
-                  className="shrink-0 border border-stone-600 bg-stone-800 px-5 py-2.5 text-sm font-medium text-stone-100 transition-colors hover:bg-stone-700 disabled:opacity-50 whitespace-nowrap"
+                  className="touch-btn shrink-0 border border-stone-600 bg-stone-800 px-5 py-2.5 text-sm font-medium text-stone-100 transition-colors hover:bg-stone-700 active:bg-stone-600 whitespace-nowrap"
                 >
                   دخول
                 </button>
@@ -1331,8 +1401,8 @@ export default function App() {
 
       {/* ROOM LOBBY */}
       {screen === 'lobby' && (
-        <div className="fixed inset-0 z-20 flex flex-col items-center justify-center overflow-y-auto bg-black/50 px-4 py-4">
-          <div className="w-full max-w-lg border border-stone-700/60 bg-[#0d0d10]/92 p-6 shadow-2xl">
+        <div className="touch-scroll fixed inset-0 z-20 flex flex-col items-center overflow-y-auto bg-black/50 px-4 py-4">
+          <div className="my-auto w-full max-w-lg border border-stone-700/60 bg-[#0d0d10]/92 p-5 shadow-2xl sm:p-6">
             <div className="mb-4 flex items-center justify-between gap-4 border-b border-stone-800 pb-3">
               <div>
                 <h2 className="font-display text-2xl font-bold text-stone-100">
@@ -1462,23 +1532,41 @@ export default function App() {
             <div className="mb-3 border-t border-stone-800/80 pt-3">
               <div className="mb-1.5 flex items-center justify-between text-xs text-stone-400">
                 <span>مود اللعب</span>
-                {isHost && (
-                  <button
-                    type="button"
-                    onClick={handleToggleToolsEnabled}
-                    className={`flex items-center gap-1 border px-2 py-0.5 text-[11px] transition-colors ${
-                      toolsEnabled
-                        ? 'border-emerald-500/60 bg-emerald-950/60 text-emerald-200'
-                        : 'border-stone-700 bg-stone-900 text-stone-400'
-                    }`}
-                  >
-                    <Shield className="h-3 w-3" />
-                    <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
-                  </button>
-                )}
-                {!isHost && (
-                  <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {isHost ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleToggleMonsterEnabled}
+                        className={`border px-2 py-0.5 text-[11px] transition-colors ${
+                          monsterEnabled
+                            ? 'border-red-500/60 bg-red-950/60 text-red-100'
+                            : 'border-stone-700 bg-stone-900 text-stone-400'
+                        }`}
+                      >
+                        <span>{monsterEnabled ? 'الزحّاف شغال' : 'الزحّاف مقفول'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleToolsEnabled}
+                        className={`flex items-center gap-1 border px-2 py-0.5 text-[11px] transition-colors ${
+                          toolsEnabled
+                            ? 'border-emerald-500/60 bg-emerald-950/60 text-emerald-200'
+                            : 'border-stone-700 bg-stone-900 text-stone-400'
+                        }`}
+                      >
+                        <Shield className="h-3 w-3" />
+                        <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span>{monsterEnabled ? 'الزحّاف شغال' : 'الزحّاف مقفول'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
+                    </>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-3 gap-1 bg-[#141418] p-1 sm:grid-cols-4">
                 {MODE_SELECTION_OPTIONS.map((opt) => {
@@ -1636,6 +1724,11 @@ export default function App() {
               {blackout && (
                 <span className="rounded border border-red-500/70 bg-red-950/80 px-1.5 py-0.5 text-[11px] font-bold text-red-100">
                   قطع نور
+                </span>
+              )}
+              {selfPlayer?.caught && (
+                <span className="rounded border border-red-400/70 bg-red-950/90 px-2 py-0.5 text-[11px] font-bold text-red-100">
+                  تم الإمساك بك · مشاهدة
                 </span>
               )}
               <span className="text-stone-500" aria-hidden="true">·</span>

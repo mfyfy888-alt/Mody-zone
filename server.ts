@@ -44,6 +44,8 @@ import {
   type EndRoundSummary,
   type GeneratorState,
   type KeyState,
+  type MonsterSnapshot,
+  type MonsterStateId,
   type PlayerRoundAward,
   type PlayerSnapshot,
   type ReplayFrame,
@@ -68,6 +70,37 @@ const TICK_DT = 1 / TICK_RATE;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const VALID_TOOLS = new Set<DefenseToolId>(['alarm', 'pan', 'water_gun']);
 const VALID_EMOTES = new Set<EmoteId>(['wave', 'laugh', 'scared', 'point']);
+
+const CRAWLER_RADIUS = 0.42;
+const CRAWLER_PATROL_SPEED = 1.65;
+const CRAWLER_CHASE_SPEED = 4.35;
+const CRAWLER_ALERT_PAUSE_MS = 1000;
+const CRAWLER_CATCH_DURATION_MS = 2200;
+const CRAWLER_CATCH_DIST = 1.25;
+const CRAWLER_VOICE_THRESHOLD = 0.24;
+const CRAWLER_VOICE_THRESHOLD_SONG = 0.32;
+
+interface MonsterServerState {
+  active: boolean;
+  x: number;
+  z: number;
+  yaw: number;
+  state: MonsterStateId;
+  speed: number;
+  targetX: number;
+  targetZ: number;
+  alertUntil: number;
+  stateUntil: number;
+  slowUntil: number;
+  patrolWaitUntil: number;
+  lastSoundPriority: number;
+  lastSoundAt: number;
+  stuckTimer: number;
+  pendingEndAt: number | null;
+  lastBroadcastX: number;
+  lastBroadcastZ: number;
+  lastBroadcastState: MonsterStateId;
+}
 
 interface PlayerStats {
   slips: number;
@@ -113,6 +146,8 @@ interface ServerPlayer {
   emoteUntil: number;
   isSeeker: boolean;
   found: boolean;
+  caught: boolean;
+  loudInWardrobeUntil: number;
   hideStartedAt: number | null;
   stats: PlayerStats;
 }
@@ -125,6 +160,8 @@ interface ServerRoom {
   modeSelection: GameModeSelection;
   activeMode: GameModeId;
   toolsEnabled: boolean;
+  monsterEnabled: boolean;
+  monster: MonsterServerState;
   blackout: boolean;
   nextBlackoutToggleAt: number | null;
   nextKeyRelocateAt: number | null;
@@ -261,7 +298,266 @@ function toPlayerSnapshot(p: ServerPlayer): PlayerSnapshot {
     emoteUntil: p.emoteUntil,
     isSeeker: p.isSeeker,
     found: p.found,
+    caught: p.caught,
   };
+}
+
+function isMonsterAllowed(room: ServerRoom): boolean {
+  return room.monsterEnabled && room.activeMode !== 'hide_seek';
+}
+
+function createInitialMonster(map: MapDefinition, active: boolean): MonsterServerState {
+  // Spawn far away from the player entry spawn point
+  const sp0 = map.spawnPoints[0] ?? { x: 0, z: 6 };
+  let best = { x: 0, z: -6 };
+  let bestDist = -1;
+  for (const r of map.rooms) {
+    const cx = (r.minX + r.maxX) / 2;
+    const cz = (r.minZ + r.maxZ) / 2;
+    const d = Math.hypot(cx - sp0.x, cz - sp0.z);
+    if (d > bestDist) {
+      bestDist = d;
+      best = { x: cx, z: cz };
+    }
+  }
+  const safe = resolveCircleCollisionsForMap(map, best.x, best.z, CRAWLER_RADIUS, {});
+  return {
+    active,
+    x: safe.x,
+    z: safe.z,
+    yaw: 0,
+    state: 'patrol',
+    speed: 0,
+    targetX: safe.x,
+    targetZ: safe.z,
+    alertUntil: 0,
+    stateUntil: 0,
+    slowUntil: 0,
+    patrolWaitUntil: 0,
+    lastSoundPriority: 0,
+    lastSoundAt: 0,
+    stuckTimer: 0,
+    pendingEndAt: null,
+    lastBroadcastX: safe.x,
+    lastBroadcastZ: safe.z,
+    lastBroadcastState: 'patrol',
+  };
+}
+
+function toMonsterSnapshot(m: MonsterServerState): MonsterSnapshot | null {
+  if (!m.active) return null;
+  return {
+    x: Number(m.x.toFixed(3)),
+    z: Number(m.z.toFixed(3)),
+    yaw: Number(m.yaw.toFixed(3)),
+    state: m.state,
+    speed: Number(m.speed.toFixed(2)),
+    targetX: Number(m.targetX.toFixed(2)),
+    targetZ: Number(m.targetZ.toFixed(2)),
+    active: m.active,
+  };
+}
+
+function pickRandomPatrolTarget(map: MapDefinition, curX: number, curZ: number): { x: number; z: number } {
+  const candidates = map.rooms.map((r) => ({
+    x: (r.minX + r.maxX) / 2 + (Math.random() - 0.5) * Math.min(2.4, (r.maxX - r.minX) * 0.45),
+    z: (r.minZ + r.maxZ) / 2 + (Math.random() - 0.5) * Math.min(2.4, (r.maxZ - r.minZ) * 0.45),
+  }));
+  const far = candidates.filter((c) => Math.hypot(c.x - curX, c.z - curZ) > 3.5);
+  const pool = far.length > 0 ? far : candidates;
+  const pick = pool[Math.floor(Math.random() * pool.length)] ?? { x: 0, z: 0 };
+  return resolveCircleCollisionsForMap(map, pick.x, pick.z, CRAWLER_RADIUS, {});
+}
+
+function notifyMonsterSound(
+  room: ServerRoom,
+  x: number,
+  z: number,
+  priority: number,
+  now = Date.now(),
+): void {
+  const m = room.monster;
+  if (room.phase !== 'exploring' || !m.active) return;
+  if (m.state === 'catching' || m.state === 'stunned') return;
+
+  const dist = Math.hypot(x - m.x, z - m.z);
+  const hearingRange = priority >= 0.75 ? 32 : 24;
+  if (dist > hearingRange) return;
+
+  // Higher priority (louder) OR fresher sound overrides current chase target
+  const stale = now - m.lastSoundAt > 2400;
+  if (m.state === 'chase' && !stale && priority + 0.08 < m.lastSoundPriority) {
+    return;
+  }
+
+  m.targetX = x;
+  m.targetZ = z;
+  m.lastSoundPriority = priority;
+  m.lastSoundAt = now;
+  m.yaw = Math.atan2(x - m.x, z - m.z);
+
+  // Pause 1 second listening & twitching head before running!
+  if (m.state === 'patrol') {
+    m.state = 'alert';
+    m.alertUntil = now + CRAWLER_ALERT_PAUSE_MS;
+    m.speed = 0;
+    broadcast(room, { type: 'monster:alert', x: Number(x.toFixed(2)), z: Number(z.toFixed(2)) });
+  }
+}
+
+function stepMonsterAI(room: ServerRoom, map: MapDefinition, dt: number, now: number): boolean {
+  const m = room.monster;
+  if (room.phase !== 'exploring' || !m.active) return false;
+
+  if (m.pendingEndAt !== null && now >= m.pendingEndAt) {
+    m.pendingEndAt = null;
+    endRound(room, 'الزحّاف مسك كل اللاعبين!', false);
+    return false;
+  }
+
+  // Handle temporary states
+  if (m.state === 'catching') {
+    m.speed = 0;
+    if (now >= m.stateUntil) {
+      m.state = 'patrol';
+      const next = pickRandomPatrolTarget(map, m.x, m.z);
+      m.targetX = next.x;
+      m.targetZ = next.z;
+    }
+    return m.state !== m.lastBroadcastState;
+  }
+
+  if (m.state === 'stunned') {
+    m.speed = 0;
+    if (now >= m.stateUntil) {
+      m.state = 'patrol';
+    }
+    return m.state !== m.lastBroadcastState;
+  }
+
+  if (m.state === 'alert') {
+    m.speed = 0;
+    if (now >= m.alertUntil) {
+      m.state = 'chase';
+    }
+    return true;
+  }
+
+  const dx = m.targetX - m.x;
+  const dz = m.targetZ - m.z;
+  const distToTarget = Math.hypot(dx, dz);
+
+  if (distToTarget < 0.9) {
+    if (m.state === 'chase') {
+      m.state = 'patrol';
+      m.patrolWaitUntil = now + 900;
+      m.lastSoundPriority = 0;
+    }
+    if (now >= m.patrolWaitUntil) {
+      const next = pickRandomPatrolTarget(map, m.x, m.z);
+      m.targetX = next.x;
+      m.targetZ = next.z;
+    }
+    m.speed = 0;
+  } else {
+    const slowMult = now < m.slowUntil ? 0.5 : 1;
+    const baseSpeed = m.state === 'chase' ? CRAWLER_CHASE_SPEED : CRAWLER_PATROL_SPEED;
+    const moveSpeed = baseSpeed * slowMult;
+    const step = Math.min(distToTarget, moveSpeed * dt);
+    const dirX = dx / distToTarget;
+    const dirZ = dz / distToTarget;
+
+    // Resolve walls AND closed doors strictly!
+    let next = resolveCircleCollisionsForMap(map, m.x + dirX * step, m.z + dirZ * step, CRAWLER_RADIUS, room.doors);
+    let moved = Math.hypot(next.x - m.x, next.z - m.z);
+
+    // If blocked by wall/closed door, probe angled tangent directions to slide around corners smoothly
+    if (moved < step * 0.35) {
+      const baseAngle = Math.atan2(dirX, dirZ);
+      const probes = [0.95, -0.95, 1.65, -1.65];
+      let bestPos = next;
+      let bestGain = moved;
+      for (const offset of probes) {
+        const ax = Math.sin(baseAngle + offset);
+        const az = Math.cos(baseAngle + offset);
+        const cand = resolveCircleCollisionsForMap(map, m.x + ax * step, m.z + az * step, CRAWLER_RADIUS, room.doors);
+        const g = Math.hypot(cand.x - m.x, cand.z - m.z);
+        if (g > bestGain + 0.005) {
+          bestGain = g;
+          bestPos = cand;
+        }
+      }
+      next = bestPos;
+      moved = bestGain;
+    }
+
+    if (moved < step * 0.22) {
+      m.stuckTimer += dt;
+      if (m.stuckTimer > 1.2) {
+        m.stuckTimer = 0;
+        m.state = 'patrol';
+        m.lastSoundPriority = 0;
+        const alt = pickRandomPatrolTarget(map, m.x, m.z);
+        m.targetX = alt.x;
+        m.targetZ = alt.z;
+      }
+    } else {
+      m.stuckTimer = 0;
+      const moveYaw = Math.atan2(next.x - m.x, next.z - m.z);
+      let dYaw = moveYaw - m.yaw;
+      while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+      while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+      m.yaw += dYaw * Math.min(1, dt * 8);
+    }
+
+    m.x = next.x;
+    m.z = next.z;
+    m.speed = moved / Math.max(0.001, dt);
+  }
+
+  // Catch check: blind! Only catches if physically close to a non-caught player
+  // Wardrobe hides you completely as long as you stay quiet (loudInWardrobeUntil <= now).
+  for (const p of room.players.values()) {
+    if (p.caught) continue;
+    const isHidingQuiet = Boolean(p.hidingInWardrobeId) && now > p.loudInWardrobeUntil;
+    if (isHidingQuiet) continue;
+
+    const d = Math.hypot(p.x - m.x, p.z - m.z);
+    const catchRange = p.hidingInWardrobeId ? 1.85 : CRAWLER_CATCH_DIST;
+    if (d <= catchRange) {
+      // Face the player & stand tall screaming!
+      m.yaw = Math.atan2(p.x - m.x, p.z - m.z);
+      m.state = 'catching';
+      m.speed = 0;
+      m.stateUntil = now + CRAWLER_CATCH_DURATION_MS;
+      p.caught = true;
+      p.moving = false;
+      p.sprinting = false;
+      if (p.hidingInWardrobeId) {
+        const wid = p.hidingInWardrobeId;
+        p.hidingInWardrobeId = null;
+        if (room.wardrobesOccupied[wid] === p.id) {
+          delete room.wardrobesOccupied[wid];
+          broadcast(room, { type: 'wardrobe:updated', wardrobeId: wid, playerId: null });
+        }
+      }
+      captureReplayClip(room, `الزحّاف مسك ${p.name}!`);
+      broadcast(room, { type: 'player:updated', player: toPlayerSnapshot(p) });
+      broadcast(room, { type: 'monster:catch', playerId: p.id, x: m.x, z: m.z });
+      broadcast(room, { type: 'room:notice', text: `الزحّاف مسك ${p.name}!` });
+
+      const alive = Array.from(room.players.values()).filter((pl) => !pl.caught);
+      if (alive.length === 0) {
+        m.pendingEndAt = now + CRAWLER_CATCH_DURATION_MS + 350;
+      }
+      return true;
+    }
+  }
+
+  const changed =
+    m.state !== m.lastBroadcastState ||
+    Math.hypot(m.x - m.lastBroadcastX, m.z - m.lastBroadcastZ) > 0.015;
+  return changed;
 }
 
 function emitSoundWave(
@@ -347,6 +643,8 @@ function toRoomSnapshot(room: ServerRoom): RoomSnapshot {
     modeSelection: room.modeSelection,
     activeMode: room.activeMode,
     toolsEnabled: room.toolsEnabled,
+    monsterEnabled: room.monsterEnabled,
+    monster: toMonsterSnapshot(room.monster),
     blackout: room.blackout,
     players: Array.from(room.players.values()).map(toPlayerSnapshot),
     doors: { ...room.doors },
@@ -400,6 +698,7 @@ function resetRoomForRound(room: ServerRoom, phase: 'lobby' | 'exploring'): void
 
   room.toolPickups = createInitialToolPickups(map);
   room.puzzles = createPuzzlesForMap(map.id);
+  room.monster = createInitialMonster(map, phase === 'exploring' && isMonsterAllowed(room));
   room.exitUnlocked =
     room.activeMode !== 'keys' &&
     room.activeMode !== 'generators' &&
@@ -449,6 +748,8 @@ function resetRoomForRound(room: ServerRoom, phase: 'lobby' | 'exploring'): void
     p.emoteUntil = 0;
     p.isSeeker = room.seekerId === p.id;
     p.found = false;
+    p.caught = false;
+    p.loudInWardrobeUntil = 0;
     p.stats = emptyStats();
   }
   room.dirtyTick = true;
@@ -648,6 +949,8 @@ function makePlayer(
     emoteUntil: 0,
     isSeeker: false,
     found: false,
+    caught: false,
+    loudInWardrobeUntil: 0,
     hideStartedAt: null,
     stats: emptyStats(),
   };
@@ -689,6 +992,8 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       modeSelection: 'classic',
       activeMode: 'classic',
       toolsEnabled: true,
+      monsterEnabled: true,
+      monster: createInitialMonster(map, false),
       blackout: false,
       nextBlackoutToggleAt: null,
       nextKeyRelocateAt: null,
@@ -801,6 +1106,13 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       break;
     }
 
+    case 'room:setMonsterEnabled': {
+      if (room.hostId !== player.id || room.phase !== 'lobby') return;
+      room.monsterEnabled = Boolean(msg.enabled);
+      broadcast(room, { type: 'room:monsterEnabledUpdated', enabled: room.monsterEnabled });
+      break;
+    }
+
     case 'player:setTool': {
       if (room.phase !== 'lobby') return;
       const tool = sanitizeTool(msg.tool);
@@ -834,12 +1146,26 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'sound:voice': {
-      if (room.phase !== 'exploring') return;
+      if (room.phase !== 'exploring' || player.caught) return;
+      const level = clamp(msg.level, 0, 1);
+      const now = Date.now();
+      const songPlayingNow =
+        room.songStartedAt !== null && now - room.songStartedAt < ROUND_SONG_DURATION_MS;
+      const monsterThreshold = songPlayingNow
+        ? CRAWLER_VOICE_THRESHOLD_SONG
+        : CRAWLER_VOICE_THRESHOLD;
+
+      // Blind monster ONLY hears loud shouting/laughing — quiet speech is ignored!
+      if (level >= monsterThreshold) {
+        if (player.hidingInWardrobeId) {
+          player.loudInWardrobeUntil = now + 4500;
+        }
+        notifyMonsterSound(room, player.x, player.z, clamp(level * 1.15, 0.55, 1.0), now);
+      }
+
       const mode = getModeDefinition(room.activeMode);
       if (!mode.soundWavesEnabled || !mode.micLevelDetectionEnabled) return;
-      const level = clamp(msg.level, 0, 1);
       if (level < 0.04) return;
-      const now = Date.now();
       const rule = mode.sounds.voice;
       if (now - player.lastVoiceWaveAt < rule.cooldownMs) return;
       player.lastVoiceWaveAt = now;
@@ -876,6 +1202,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'player:input': {
+      if (player.caught) return;
       const now = Date.now();
       const refill = Math.min(0.2, Math.max(0, (now - player.lastBudgetRefill) / 1000));
       player.simBudget = Math.min(0.28, player.simBudget + refill);
@@ -934,6 +1261,9 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
               emitSoundWave(room, 'sprint', player.x, 0.12, player.z, 0.88, player.id);
             }
           }
+          if (player.grounded && player.sprinting) {
+            notifyMonsterSound(room, player.x, player.z, 0.62, now);
+          }
         }
       }
       break;
@@ -965,6 +1295,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       }
       broadcast(room, { type: 'door:updated', doorId: door.id, open: nextOpen });
       emitSoundWave(room, 'door', door.x, 1.0, door.z, 1.0, player.id);
+      notifyMonsterSound(room, door.x, door.z, 0.68);
       break;
     }
 
@@ -1042,6 +1373,7 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
         material: prop.material,
       });
       emitSoundWave(room, 'door', prop.x, prop.y, prop.z, 0.95, player.id, room.activeMode === 'blind_monster' || room.activeMode === 'friday_night');
+      notifyMonsterSound(room, prop.x, prop.z, 0.85);
       break;
     }
 
@@ -1230,6 +1562,18 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
       });
       if (player.tool === 'alarm') {
         emitSoundWave(room, 'door', player.x, 1.0, player.z, 1.0, player.id, true);
+        notifyMonsterSound(room, player.x, player.z, 1.0);
+      } else if (player.tool === 'pan' && room.monster.active) {
+        if (Math.hypot(player.x - room.monster.x, player.z - room.monster.z) <= 3.4) {
+          room.monster.state = 'stunned';
+          room.monster.stateUntil = Date.now() + 2200;
+          broadcast(room, { type: 'room:notice', text: `${player.name} دوّخ الزحّاف بالمقلاية!` });
+        }
+      } else if (player.tool === 'water_gun' && room.monster.active) {
+        if (Math.hypot(player.x - room.monster.x, player.z - room.monster.z) <= 5.6) {
+          room.monster.slowUntil = Date.now() + 4000;
+          broadcast(room, { type: 'room:notice', text: `${player.name} بطّأ الزحّاف بمسدس المية!` });
+        }
       }
       room.dirtyTick = true;
       break;
@@ -1391,9 +1735,18 @@ setInterval(() => {
       }
     }
 
+    const monsterMoved = stepMonsterAI(room, map, TICK_DT, now);
+    if (monsterMoved) anyChanged = true;
+
     if (anyChanged) {
+      const mSnap = toMonsterSnapshot(room.monster);
+      if (mSnap) {
+        room.monster.lastBroadcastX = room.monster.x;
+        room.monster.lastBroadcastZ = room.monster.z;
+        room.monster.lastBroadcastState = room.monster.state;
+      }
       const players = Array.from(room.players.values()).map(toPlayerSnapshot);
-      broadcast(room, { type: 'world:tick', t: now, players });
+      broadcast(room, { type: 'world:tick', t: now, players, monster: mSnap });
     }
   }
 }, 1000 / TICK_RATE);
