@@ -2,6 +2,10 @@ import type { ClientMessage, ServerMessage } from '../shared/protocol';
 
 export type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 
+function getWebSocketUrl(): string {
+  return (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/ws';
+}
+
 export class GameSocket {
   private ws: WebSocket | null = null;
   private onMessage: (msg: ServerMessage) => void;
@@ -19,13 +23,20 @@ export class GameSocket {
 
   connect(): void {
     this.closedManually = false;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
 
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
     this.onStatus('connecting');
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}/ws`;
+    const url = getWebSocketUrl();
     const ws = new WebSocket(url);
     this.ws = ws;
 
@@ -49,13 +60,26 @@ export class GameSocket {
       this.ws = null;
       this.onStatus('disconnected');
       if (!this.closedManually) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 2000);
+        this.reconnectTimer = window.setTimeout(() => this.connect(), 1500);
       }
     };
 
     ws.onerror = () => {
-      // onclose will handle reconnection
+      // onclose handles status update & automatic reconnect
     };
+  }
+
+  createRoom(name: string): void {
+    this.send({ type: 'room:create', name });
+  }
+
+  joinRoom(rawCode: string, name: string): void {
+    const code = rawCode.trim().toUpperCase();
+    this.send({ type: 'room:join', code, name });
+  }
+
+  leaveRoom(): void {
+    this.send({ type: 'room:leave' });
   }
 
   send(msg: ClientMessage): void {
@@ -71,8 +95,9 @@ export class GameSocket {
       this.reconnectTimer = null;
     }
     if (this.ws) {
-      this.ws.close();
+      const old = this.ws;
       this.ws = null;
+      old.close();
     }
   }
 }

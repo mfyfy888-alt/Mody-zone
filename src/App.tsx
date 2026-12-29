@@ -304,7 +304,7 @@ export default function App() {
     setErrorMsg(null);
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
-    socketRef.current?.send({ type: 'room:create', name });
+    void socketRef.current?.createRoom(name);
   };
 
   const handleJoinRoom = (e?: React.FormEvent) => {
@@ -318,7 +318,7 @@ export default function App() {
     }
     const name = persistName(playerName);
     if (!playerName.trim()) setPlayerName(name);
-    socketRef.current?.send({ type: 'room:join', code, name });
+    void socketRef.current?.joinRoom(code, name);
   };
 
   const handleStartExplore = () => {
@@ -402,7 +402,7 @@ export default function App() {
     setMicOn(false);
     setMicLevel(0);
     setBlindVisionPreview(false);
-    socketRef.current?.send({ type: 'room:leave' });
+    socketRef.current?.leaveRoom();
     syncRef.current = {
       phase: 'home',
       activeMode: 'classic',
@@ -562,7 +562,9 @@ export default function App() {
 
               {connStatus !== 'connected' && (
                 <p className="text-center text-xs text-stone-400">
-                  جاري الاتصال بالسيرفر...
+                  {connStatus === 'disconnected'
+                    ? 'انقطع الاتصال بالسيرفر، جاري إعادة المحاولة...'
+                    : 'جاري الاتصال بالسيرفر...'}
                 </p>
               )}
             </div>

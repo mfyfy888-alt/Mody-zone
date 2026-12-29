@@ -7,9 +7,11 @@
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
+    "deploy": "npm run build && wrangler deploy",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "lint:worker": "tsc -p tsconfig.worker.json --noEmit"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -27,6 +29,8 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261225.1",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -35,6 +39,6 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "wrangler": "^4.177.0"
   }
 }

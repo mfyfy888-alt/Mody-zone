@@ -86,14 +86,24 @@ interface ServerRoom {
 
 const rooms = new Map<string, ServerRoom>();
 const clientRoomMap = new Map<WebSocket, { roomCode: string; playerId: string }>();
+const wsAssignedCode = new Map<WebSocket, string>();
+const reservedCodes = new Map<string, number>();
+
+function cleanupExpiredReservations(): void {
+  const now = Date.now();
+  for (const [code, expiresAt] of reservedCodes.entries()) {
+    if (now > expiresAt) reservedCodes.delete(code);
+  }
+}
 
 function generateRoomCode(): string {
+  cleanupExpiredReservations();
   for (let attempt = 0; attempt < 50; attempt++) {
     let code = '';
     for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
       code += CODE_CHARS[crypto.randomInt(0, CODE_CHARS.length)];
     }
-    if (!rooms.has(code)) return code;
+    if (!rooms.has(code) && !reservedCodes.has(code)) return code;
   }
   return crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, ROOM_CODE_LENGTH);
 }
@@ -263,7 +273,9 @@ function handleClientMessage(ws: WebSocket, raw: string): void {
 
   if (msg.type === 'room:create') {
     removeClientFromRoom(ws);
-    const code = generateRoomCode();
+    const assigned = wsAssignedCode.get(ws);
+    const code = assigned && !rooms.has(assigned) ? assigned : generateRoomCode();
+    reservedCodes.delete(code);
     const playerId = crypto.randomUUID();
     const spawn = pickSpawn(0);
     const now = Date.now();
@@ -599,20 +611,48 @@ async function startServer(): Promise<void> {
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, rooms: rooms.size });
+    res.json({ ok: true, rooms: rooms.size, runtime: 'node-dev' });
+  });
+
+  app.post('/api/rooms', (_req, res) => {
+    const code = generateRoomCode();
+    reservedCodes.set(code, Date.now() + 60_000);
+    res.status(201).json({ code });
+  });
+
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    res.json({
+      exists: Boolean(room),
+      count: room ? room.players.size : 0,
+      max: MAX_PLAYERS,
+    });
   });
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    try {
+      const reqUrl = new URL(req.url || '/ws', 'http://localhost');
+      const roomCode = (reqUrl.searchParams.get('room') || '').trim().toUpperCase();
+      if (/^[A-Z0-9]{4,6}$/.test(roomCode)) {
+        wsAssignedCode.set(ws, roomCode);
+      }
+    } catch {
+      // Ignore malformed query string
+    }
+
     ws.on('message', (data) => {
       handleClientMessage(ws, data.toString());
     });
     ws.on('close', () => {
+      wsAssignedCode.delete(ws);
       removeClientFromRoom(ws);
     });
     ws.on('error', () => {
+      wsAssignedCode.delete(ws);
       removeClientFromRoom(ws);
     });
   });
