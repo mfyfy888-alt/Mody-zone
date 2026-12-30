@@ -1,8 +1,7 @@
 export type GameModeId =
   | 'classic'
   | 'blind_monster'
-  | 'keys'
-  | 'generators'
+  | 'keys_generators'
   | 'hide_seek'
   | 'friday_night';
 export type GameModeSelection = GameModeId | 'random';

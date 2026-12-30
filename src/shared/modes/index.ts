@@ -8,29 +8,16 @@ const NO_SOUNDS: GameModeDefinition['sounds'] = {
   voice: { enabled: false, maxRadius: 0, duration: 0, color: '#38bdf8', cooldownMs: 300 },
 };
 
-export const keysMode: GameModeDefinition = {
-  id: 'keys',
-  nameAr: 'المفاتيح',
-  shortDescAr: 'اجمع المفاتيح أو حل الألغاز عشان تفتح باب الخروج وتهربوا سوا.',
+export const keysGeneratorsMode: GameModeDefinition = {
+  id: 'keys_generators',
+  nameAr: 'المفاتيح والمولدات',
+  shortDescAr: 'اجمع المفاتيح وشغّل المولدات عشان يرجع النور ويفتح باب الخروج وتهربوا سوا.',
   soundWavesEnabled: false,
   blindVisionEnabled: false,
   micLevelDetectionEnabled: false,
   quietWalkEmitsSound: false,
-  blindVisionFogDensity: 0.082,
-  blindVisionExposure: 1.05,
-  sounds: NO_SOUNDS,
-};
-
-export const generatorsMode: GameModeDefinition = {
-  id: 'generators',
-  nameAr: 'المولدات',
-  shortDescAr: 'شغّل المولدات المتفرقة في المكان عشان يرجع النور ويفتح باب الخروج.',
-  soundWavesEnabled: false,
-  blindVisionEnabled: false,
-  micLevelDetectionEnabled: false,
-  quietWalkEmitsSound: false,
-  blindVisionFogDensity: 0.095,
-  blindVisionExposure: 0.9,
+  blindVisionFogDensity: 0.088,
+  blindVisionExposure: 0.96,
   sounds: NO_SOUNDS,
 };
 
@@ -66,8 +53,7 @@ export const fridayNightMode: GameModeDefinition = {
 
 export const GAME_MODES: Record<GameModeId, GameModeDefinition> = {
   classic: classicMode,
-  keys: keysMode,
-  generators: generatorsMode,
+  keys_generators: keysGeneratorsMode,
   blind_monster: blindMonsterMode,
   hide_seek: hideSeekMode,
   friday_night: fridayNightMode,
@@ -75,8 +61,7 @@ export const GAME_MODES: Record<GameModeId, GameModeDefinition> = {
 
 export const GAME_MODE_LIST: GameModeDefinition[] = [
   classicMode,
-  keysMode,
-  generatorsMode,
+  keysGeneratorsMode,
   blindMonsterMode,
   hideSeekMode,
   fridayNightMode,
@@ -102,8 +87,7 @@ export const MODE_SELECTION_OPTIONS: Array<{
 export function isValidModeSelection(raw: unknown): raw is GameModeSelection {
   return (
     raw === 'classic' ||
-    raw === 'keys' ||
-    raw === 'generators' ||
+    raw === 'keys_generators' ||
     raw === 'blind_monster' ||
     raw === 'hide_seek' ||
     raw === 'friday_night' ||

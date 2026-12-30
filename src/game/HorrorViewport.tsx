@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   DOOR_INTERACT_DIST,
+  DRAWER_INTERACT_DIST,
   PLAYER_EYE_HEIGHT,
   WARDROBE_INTERACT_DIST,
   getWardrobeInsidePosition,
@@ -23,6 +24,12 @@ import {
   CEMETERY_HOUSE_PROPS,
   type ForestMissionState,
 } from '../shared/forestMission';
+import {
+  getHouseEscapeUnlockedCount,
+  isHouseEscapeComplete,
+  type HouseEscapeItemId,
+  type HouseEscapeState,
+} from '../shared/houseEscape';
 import { CEMETERY_GATE_ID, CEMETERY_GRAVES } from '../shared/maps/forest';
 import {
   EMOTE_LIST,
@@ -39,6 +46,12 @@ import type { PuzzlePublicState } from '../shared/puzzles';
 import type { ExtraMonsterSnapshot } from '../shared/extraMonsters';
 import { createBehindYouMonster } from './behindYouModel';
 import { createCrawlerMonster } from './crawlerModel';
+import { createDoorkeeperMonster } from './doorkeeperModel';
+import {
+  buildExtraDecorForMap,
+  createHeldCigaretteRig,
+  type ExtraDecorHandle,
+} from './extraProps';
 import { createPlayerAvatar, type RemotePlayerRig } from './houseBuilder';
 import { soundEngine } from './soundEngine';
 import { createHouseTextures } from './textures';
@@ -47,6 +60,7 @@ import { buildWorldForMap, type BuiltWorld } from './worldBuilder';
 export interface InteractionPrompt {
   kind:
     | 'door'
+    | 'drawer'
     | 'wardrobe'
     | 'wardrobe-exit'
     | 'prop'
@@ -64,6 +78,10 @@ export interface InteractionPrompt {
     | 'forest-candle'
     | 'forest-portraits'
     | 'forest-safe'
+    | 'house-escape-item'
+    | 'house-escape-note'
+    | 'house-escape-door'
+    | 'cigarette-pack'
     | 'exit'
     | 'tag';
   id: string;
@@ -79,6 +97,7 @@ export interface HudTelemetry {
   pointerLocked: boolean;
   prompt: InteractionPrompt | null;
   fps: number;
+  cigarettePuffs?: number;
 }
 
 export interface InputBridge {
@@ -92,6 +111,8 @@ export interface InputBridge {
   triggerToolUse: () => void;
   triggerBanana: () => void;
   triggerEmote: (emote: EmoteId) => void;
+  triggerCigarettePuff: () => void;
+  triggerCigaretteDrop: () => void;
   requestLock: () => void;
 }
 
@@ -117,12 +138,14 @@ export interface WorldSyncState {
   extraMonstersEnabled?: boolean;
   monster: MonsterSnapshot | null;
   extraMonster: ExtraMonsterSnapshot | null;
+  extraMonsters?: ExtraMonsterSnapshot[];
   monsterScareUntil: number;
   blackout: boolean;
   blindVisionPreview: boolean;
   selfId: string | null;
   players: PlayerSnapshot[];
   doors: Record<string, boolean>;
+  drawers?: Record<string, boolean>;
   wardrobesOccupied: Record<string, string>;
   brokenProps: string[];
   bananas: BananaState[];
@@ -132,6 +155,7 @@ export interface WorldSyncState {
   puzzles: PuzzlePublicState[];
   gate: CemeteryGateState | null;
   forestMission: ForestMissionState | null;
+  houseEscape?: Omit<HouseEscapeState, 'keypadCode'> | null;
   exitUnlocked: boolean;
   seekerId: string | null;
   latestServerSelf: PlayerSnapshot | null;
@@ -168,6 +192,7 @@ interface HorrorViewportProps {
   }) => void;
   onToggleFlashlight: (on: boolean) => void;
   onInteractDoor: (doorId: string) => void;
+  onInteractDrawer: (drawerId: string) => void;
   onInteractWardrobe: (wardrobeId: string) => void;
   onInteractProp: (propId: string) => void;
   onReadNote: (noteId: string) => void;
@@ -184,6 +209,9 @@ interface HorrorViewportProps {
   onForestLightCandle: () => void;
   onForestOpenPortraits: () => void;
   onForestOpenSafe: () => void;
+  onHouseEscapePickup: (itemId: HouseEscapeItemId) => void;
+  onHouseEscapeReadCodeNote: () => void;
+  onHouseEscapeOpenDoor: () => void;
   onEscapeExit: () => void;
   onTagPlayer: (targetId: string) => void;
   onBananaSlip: (bananaId: string) => void;
@@ -192,6 +220,7 @@ interface HorrorViewportProps {
   onSendEmote: (emote: EmoteId) => void;
   onMirrorScare: () => void;
   onReverbZoneChange: (zone: 'room' | 'corridor' | 'outdoor') => void;
+  onNotice?: (text: string) => void;
   onHudChange: (hud: HudTelemetry) => void;
   onContextError?: (msg: string) => void;
 }
@@ -275,6 +304,7 @@ export function HorrorViewport({
   onSendInput,
   onToggleFlashlight,
   onInteractDoor,
+  onInteractDrawer,
   onInteractWardrobe,
   onInteractProp,
   onReadNote,
@@ -291,6 +321,9 @@ export function HorrorViewport({
   onForestLightCandle,
   onForestOpenPortraits,
   onForestOpenSafe,
+  onHouseEscapePickup,
+  onHouseEscapeReadCodeNote,
+  onHouseEscapeOpenDoor,
   onEscapeExit,
   onTagPlayer,
   onBananaSlip,
@@ -299,6 +332,7 @@ export function HorrorViewport({
   onSendEmote,
   onMirrorScare,
   onReverbZoneChange,
+  onNotice,
   onHudChange,
   onContextError,
 }: HorrorViewportProps) {
@@ -307,6 +341,7 @@ export function HorrorViewport({
     onSendInput,
     onToggleFlashlight,
     onInteractDoor,
+    onInteractDrawer,
     onInteractWardrobe,
     onInteractProp,
     onReadNote,
@@ -323,6 +358,9 @@ export function HorrorViewport({
     onForestLightCandle,
     onForestOpenPortraits,
     onForestOpenSafe,
+    onHouseEscapePickup,
+    onHouseEscapeReadCodeNote,
+    onHouseEscapeOpenDoor,
     onEscapeExit,
     onTagPlayer,
     onBananaSlip,
@@ -331,6 +369,7 @@ export function HorrorViewport({
     onSendEmote,
     onMirrorScare,
     onReverbZoneChange,
+    onNotice,
     onHudChange,
     onContextError,
   });
@@ -338,6 +377,7 @@ export function HorrorViewport({
     onSendInput,
     onToggleFlashlight,
     onInteractDoor,
+    onInteractDrawer,
     onInteractWardrobe,
     onInteractProp,
     onReadNote,
@@ -354,6 +394,9 @@ export function HorrorViewport({
     onForestLightCandle,
     onForestOpenPortraits,
     onForestOpenSafe,
+    onHouseEscapePickup,
+    onHouseEscapeReadCodeNote,
+    onHouseEscapeOpenDoor,
     onEscapeExit,
     onTagPlayer,
     onBananaSlip,
@@ -362,6 +405,7 @@ export function HorrorViewport({
     onSendEmote,
     onMirrorScare,
     onReverbZoneChange,
+    onNotice,
     onHudChange,
     onContextError,
   };
@@ -423,6 +467,8 @@ export function HorrorViewport({
     );
     camera.rotation.order = 'YXZ';
 
+    scene.add(camera);
+
     const hemi = new THREE.HemisphereLight(0x465d78, 0x1b1510, 0.42);
     scene.add(hemi);
 
@@ -432,6 +478,10 @@ export function HorrorViewport({
     let activeMap: MapDefinition = getMapDefinition(activeMapId);
     let house: BuiltWorld = buildWorldForMap(activeMap, textures, isSoftwareGl, isMobile);
     scene.add(house.group);
+    let extraDecor: ExtraDecorHandle = buildExtraDecorForMap(activeMapId, isMobile);
+    scene.add(extraDecor.group);
+    const heldCig = createHeldCigaretteRig();
+    camera.add(heldCig.group);
     scene.background = new THREE.Color(activeMap.atmosphere.bgColor);
     (scene.fog as THREE.FogExp2).color.setHex(activeMap.atmosphere.fogColor);
     (scene.fog as THREE.FogExp2).density = activeMap.atmosphere.fogDensity;
@@ -449,10 +499,14 @@ export function HorrorViewport({
       if (nextMapId === activeMapId) return;
       scene.remove(house.group);
       house.dispose();
+      scene.remove(extraDecor.group);
+      extraDecor.dispose();
       activeMapId = nextMapId;
       activeMap = getMapDefinition(nextMapId);
       house = buildWorldForMap(activeMap, textures, isSoftwareGl, isMobile);
       scene.add(house.group);
+      extraDecor = buildExtraDecorForMap(activeMapId, isMobile);
+      scene.add(extraDecor.group);
       scene.background = new THREE.Color(activeMap.atmosphere.bgColor);
       (scene.fog as THREE.FogExp2).color.setHex(activeMap.atmosphere.fogColor);
       hemi.color.setHex(activeMap.atmosphere.hemiSky);
@@ -582,6 +636,24 @@ export function HorrorViewport({
     let byYaw = 0;
     let byInit = false;
 
+    // Original lightweight monster: "البوّاب" (House, School, Hospital, non-bloody)
+    const doorkeeper = createDoorkeeperMonster(isMobile);
+    doorkeeper.setStepCallback(() => {
+      if (doorkeeper.root.visible) {
+        soundEngine.playDoorkeeperStep(
+          doorkeeper.root.position.x,
+          doorkeeper.root.position.y + 0.2,
+          doorkeeper.root.position.z,
+        );
+      }
+    });
+    scene.add(doorkeeper.root);
+    let dkX = -10.5;
+    let dkY = 0;
+    let dkZ = 0;
+    let dkYaw = 0;
+    let dkInit = false;
+
     // Shared geometries for expanding 3D sonar sound waves (zero per-wave geometry allocation)
     const waveRingGeo = new THREE.RingGeometry(0.84, 1.0, 32);
     waveRingGeo.rotateX(-Math.PI / 2);
@@ -676,7 +748,8 @@ export function HorrorViewport({
       const hiding = Boolean(self?.hidingInWardrobeId);
       const roomName = getRoomNameForMap(activeMap, kin.x, kin.z, kin.y);
       const batteryInt = Math.round(batteryLevel);
-      const sig = `${roomName}|${flashlightOn}|${batteryInt}|${hiding}|${pointerLocked}|${currentFps}|${curPrompt?.kind ?? ''}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
+      const cigPuffs = heldCig.getState().active ? heldCig.getState().puffsLeft : 0;
+      const sig = `${roomName}|${flashlightOn}|${batteryInt}|${hiding}|${pointerLocked}|${currentFps}|${cigPuffs}|${curPrompt?.kind ?? ''}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
       if (force || sig !== lastHudSignature) {
         lastHudSignature = sig;
         callbacksRef.current.onHudChange({
@@ -687,6 +760,7 @@ export function HorrorViewport({
           pointerLocked,
           prompt: curPrompt,
           fps: currentFps,
+          cigarettePuffs: cigPuffs,
         });
       }
     };
@@ -727,22 +801,68 @@ export function HorrorViewport({
       // Exit door (ground floor)
       if (sameFloor(0)) {
         const exitDist = Math.hypot(kin.x - activeMap.exitDoor.x, kin.z - activeMap.exitDoor.z);
-        if (exitDist <= 3.0 && exitDist < bestDist) {
+        if (exitDist <= 3.1 && exitDist < bestDist) {
           bestDist = exitDist;
-          best = {
-            kind: 'exit',
-            id: 'exit',
-            label: state.exitUnlocked ? 'اهرب من المكان!' : 'باب الخروج مقفول',
-          };
+          if (state.houseEscape && !isHouseEscapeComplete(state.houseEscape)) {
+            const done = getHouseEscapeUnlockedCount(state.houseEscape);
+            best = {
+              kind: 'house-escape-door',
+              id: 'exit-locks',
+              label: `فك أقفال باب الخروج (${done}/5)`,
+            };
+          } else {
+            best = {
+              kind: 'exit',
+              id: 'exit',
+              label: state.exitUnlocked ? 'اهرب من المكان!' : 'باب الخروج مقفول',
+            };
+          }
         }
       }
 
-      for (const k of state.keys) {
-        if (k.collected || !sameFloor(k.y)) continue;
-        const d = Math.hypot(kin.x - k.x, kin.z - k.z);
-        if (d <= 2.5 && d < bestDist) {
-          bestDist = d;
-          best = { kind: 'key', id: k.id, label: `خد ${k.labelAr}` };
+      // House escape tools, keys & code paper (gated behind open drawer when inside a drawer)
+      if (state.houseEscape && isHouseMap) {
+        const he = state.houseEscape;
+        for (const it of he.items) {
+          if (it.collected || !sameFloor(it.y)) continue;
+          if (it.drawerId && !state.drawers?.[it.drawerId]) continue;
+          const drDef = it.drawerId ? activeMap.drawers?.find((dr) => dr.id === it.drawerId) : undefined;
+          const ix = it.x + (drDef ? drDef.slideDirX * drDef.maxSlide : 0);
+          const iz = it.z + (drDef ? drDef.slideDirZ * drDef.maxSlide : 0);
+          const d = Math.hypot(kin.x - ix, kin.z - iz);
+          const score = it.drawerId ? d - 0.35 : d;
+          if (d <= 2.4 && score < bestDist) {
+            bestDist = score;
+            best = { kind: 'house-escape-item', id: it.id, label: `خد ${it.nameAr}` };
+          }
+        }
+        const cn = he.codeNote;
+        if (sameFloor(cn.y) && (!cn.drawerId || state.drawers?.[cn.drawerId])) {
+          const drDef = cn.drawerId ? activeMap.drawers?.find((dr) => dr.id === cn.drawerId) : undefined;
+          const cx = cn.x + (drDef ? drDef.slideDirX * drDef.maxSlide : 0);
+          const cz = cn.z + (drDef ? drDef.slideDirZ * drDef.maxSlide : 0);
+          const d = Math.hypot(kin.x - cx, kin.z - cz);
+          const score = cn.drawerId ? d - 0.35 : d;
+          if (d <= 2.25 && score < bestDist) {
+            bestDist = score;
+            best = { kind: 'house-escape-note', id: 'code-note', label: `اقرأ: ${cn.titleAr}` };
+          }
+        }
+      }
+
+      if (state.activeMode === 'keys_generators' || state.activeMode === 'friday_night') {
+        for (const k of state.keys) {
+          if (k.collected || !sameFloor(k.y)) continue;
+          if (k.drawerId && !state.drawers?.[k.drawerId]) continue;
+          const drDef = k.drawerId ? activeMap.drawers?.find((dr) => dr.id === k.drawerId) : undefined;
+          const kx = k.x + (drDef ? drDef.slideDirX * drDef.maxSlide : 0);
+          const kz = k.z + (drDef ? drDef.slideDirZ * drDef.maxSlide : 0);
+          const d = Math.hypot(kin.x - kx, kin.z - kz);
+          const score = k.drawerId ? d - 0.35 : d;
+          if (d <= 2.5 && score < bestDist) {
+            bestDist = score;
+            best = { kind: 'key', id: k.id, label: `خد ${k.labelAr}` };
+          }
         }
       }
 
@@ -823,7 +943,7 @@ export function HorrorViewport({
       }
 
       if (
-        (state.activeMode === 'generators' || state.forestMission?.stage === 'generators') &&
+        (state.activeMode === 'keys_generators' || state.forestMission?.stage === 'generators') &&
         sameFloor(0)
       ) {
         for (const g of state.generators) {
@@ -878,9 +998,14 @@ export function HorrorViewport({
 
       for (const n of activeMap.notes) {
         if (!sameFloor(n.y)) continue;
-        const d = Math.hypot(kin.x - n.x, kin.z - n.z);
-        if (d <= 2.2 && d < bestDist) {
-          bestDist = d;
+        if (n.drawerId && !state.drawers?.[n.drawerId]) continue;
+        const drDef = n.drawerId ? activeMap.drawers?.find((dr) => dr.id === n.drawerId) : undefined;
+        const nx = n.x + (drDef ? drDef.slideDirX * drDef.maxSlide : 0);
+        const nz = n.z + (drDef ? drDef.slideDirZ * drDef.maxSlide : 0);
+        const d = Math.hypot(kin.x - nx, kin.z - nz);
+        const score = n.drawerId ? d - 0.35 : d;
+        if (d <= 2.2 && score < bestDist) {
+          bestDist = score;
           best = { kind: 'note', id: n.id, label: `اقرأ: ${n.titleAr}` };
         }
       }
@@ -945,6 +1070,35 @@ export function HorrorViewport({
         }
       }
 
+      if (activeMap.drawers) {
+        for (const dr of activeMap.drawers) {
+          const drY = isHouseMap ? getHouseFloorY(dr.floor ?? 0) : 0;
+          if (!sameFloor(drY)) continue;
+          const isOpen = Boolean(state.drawers?.[dr.id]);
+          const frontOff = dr.depth * 0.5 + (isOpen ? dr.maxSlide : 0);
+          const fx = dr.x + dr.slideDirX * frontOff;
+          const fz = dr.z + dr.slideDirZ * frontOff;
+          const dist = Math.hypot(kin.x - fx, kin.z - fz);
+          if (dist <= DRAWER_INTERACT_DIST && dist < bestDist) {
+            bestDist = dist;
+            best = {
+              kind: 'drawer',
+              id: dr.id,
+              label: isOpen ? `اقفل ${dr.labelAr}` : `افتح ${dr.labelAr}`,
+            };
+          }
+        }
+      }
+
+      for (const pk of extraDecor.packs) {
+        if (!sameFloor(pk.y)) continue;
+        const d = Math.hypot(kin.x - pk.x, kin.z - pk.z);
+        if (d <= 2.3 && d < bestDist) {
+          bestDist = d;
+          best = { kind: 'cigarette-pack', id: pk.id, label: 'خد سيجارة (ولّعها)' };
+        }
+      }
+
       return best;
     };
 
@@ -954,6 +1108,9 @@ export function HorrorViewport({
       switch (prompt.kind) {
         case 'door':
           callbacksRef.current.onInteractDoor(prompt.id);
+          break;
+        case 'drawer':
+          callbacksRef.current.onInteractDrawer(prompt.id);
           break;
         case 'wardrobe':
         case 'wardrobe-exit':
@@ -1005,6 +1162,21 @@ export function HorrorViewport({
           break;
         case 'forest-safe':
           callbacksRef.current.onForestOpenSafe();
+          break;
+        case 'house-escape-item':
+          callbacksRef.current.onHouseEscapePickup(prompt.id as HouseEscapeItemId);
+          break;
+        case 'house-escape-note':
+          callbacksRef.current.onHouseEscapeReadCodeNote();
+          break;
+        case 'house-escape-door':
+          callbacksRef.current.onHouseEscapeOpenDoor();
+          break;
+        case 'cigarette-pack':
+          heldCig.pickUp();
+          soundEngine.playMatchLight(kin.x, kin.y, kin.z);
+          callbacksRef.current.onNotice?.('ولّعت السيجارة! دوس V أو زرار النفس عشان تشربها');
+          emitHudIfChanged(true);
           break;
         case 'exit':
           callbacksRef.current.onEscapeExit();
@@ -1075,6 +1247,20 @@ export function HorrorViewport({
     const triggerEmote = (emote: EmoteId) => {
       callbacksRef.current.onSendEmote(emote);
     };
+    const triggerCigarettePuff = () => {
+      const res = heldCig.takePuff();
+      if (!res.puffed) return;
+      soundEngine.playCigarettePuff();
+      if (res.finished) {
+        callbacksRef.current.onNotice?.('السيجارة خلصت — خد واحدة تانية من أي علبة');
+      }
+      emitHudIfChanged(true);
+    };
+    const triggerCigaretteDrop = () => {
+      if (!heldCig.getState().active) return;
+      heldCig.drop();
+      emitHudIfChanged(true);
+    };
 
     inputBridgeRef.current = {
       joyX: 0,
@@ -1087,6 +1273,8 @@ export function HorrorViewport({
       triggerToolUse,
       triggerBanana,
       triggerEmote,
+      triggerCigarettePuff,
+      triggerCigaretteDrop,
       requestLock,
     };
 
@@ -1195,6 +1383,10 @@ export function HorrorViewport({
         toggleFlashlight();
       } else if (e.code === 'KeyG') {
         triggerBanana();
+      } else if (e.code === 'KeyV') {
+        triggerCigarettePuff();
+      } else if (e.code === 'KeyX') {
+        triggerCigaretteDrop();
       } else if (e.code === 'Digit1') {
         triggerEmote('wave');
       } else if (e.code === 'Digit2') {
@@ -1475,16 +1667,42 @@ export function HorrorViewport({
         const pFloorOk = !pDef || Math.abs((pDef.floor ?? 0) - selfFloorIdx) <= 1;
         obj.visible = pFloorOk && !state.brokenProps.includes(pid);
       }
-      const showKeys = state.activeMode === 'keys' || state.activeMode === 'friday_night';
+      const showKeys = state.activeMode === 'keys_generators' || state.activeMode === 'friday_night';
       for (const [kid, obj] of house.extras.keyMeshes.entries()) {
         const k = state.keys.find((it) => it.id === kid);
-        obj.visible = Boolean(showKeys && k && !k.collected);
-        if (obj.visible) {
-          obj.rotation.y = elapsed * 1.8;
+        if (!showKeys || !k || k.collected) {
+          obj.visible = false;
+          continue;
+        }
+        if (k.drawerId) {
+          const dr = house.drawers?.get(k.drawerId);
+          const slide = dr ? dr.currentSlide : 0;
+          obj.visible = slide > 0.03;
+          obj.position.set(
+            k.x + (dr ? dr.def.slideDirX * slide : 0),
+            k.y + 0.022,
+            k.z + (dr ? dr.def.slideDirZ * slide : 0),
+          );
+        } else {
+          obj.visible = true;
+          obj.position.set(k.x, k.y + 0.022, k.z);
+        }
+      }
+      for (const [nid, obj] of house.extras.noteMeshes.entries()) {
+        const nDef = activeMap.notes.find((it) => it.id === nid);
+        if (nDef?.drawerId) {
+          const dr = house.drawers?.get(nDef.drawerId);
+          const slide = dr ? dr.currentSlide : 0;
+          obj.visible = slide > 0.03;
+          obj.position.set(
+            nDef.x + (dr ? dr.def.slideDirX * slide : 0),
+            nDef.y + 0.01,
+            nDef.z + (dr ? dr.def.slideDirZ * slide : 0),
+          );
         }
       }
       const showGens =
-        state.activeMode === 'generators' ||
+        state.activeMode === 'keys_generators' ||
         state.forestMission?.stage === 'generators' ||
         state.forestMission?.stage === 'escape';
       for (const [gid, gm] of house.extras.genMeshes.entries()) {
@@ -1499,6 +1717,9 @@ export function HorrorViewport({
       for (const [tid, pm] of house.extras.pickupMeshes.entries()) {
         const tp = state.toolPickups.find((it) => it.id === tid);
         pm.visible = Boolean(state.toolsEnabled && tp && tp.available);
+        if (tp) {
+          pm.position.set(tp.x, tp.y ?? 0, tp.z);
+        }
       }
       // Sync banana peels
       const bananaIds = new Set(state.bananas.map((b) => b.id));
@@ -1718,6 +1939,170 @@ export function HorrorViewport({
         house.extras.forest.syncMission(state.forestMission, elapsed, state.exitUnlocked);
       }
 
+      // House Exit Door 5-lock escape visuals (items, code note, falling locks, LEDs, blinking alarm, swinging leaves)
+      if (activeMap.id === 'house') {
+        const heGroupName = '__houseEscapeGroup';
+        let heGroup = house.extras.group.getObjectByName(heGroupName) as THREE.Group | undefined;
+        if (state.houseEscape) {
+          const he = state.houseEscape;
+          if (!heGroup) {
+            heGroup = new THREE.Group();
+            heGroup.name = heGroupName;
+            // Code note on dining table
+            const noteMat = new THREE.MeshStandardMaterial({
+              color: 0xfef3c7,
+              emissive: 0xd97706,
+              emissiveIntensity: 0.42,
+              roughness: 0.85,
+            });
+            const noteMesh = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.02, 0.36), noteMat);
+            noteMesh.name = 'he:codeNote';
+            noteMesh.rotation.y = 0.22;
+            heGroup.add(noteMesh);
+
+            for (const it of he.items) {
+              const ig = new THREE.Group();
+              ig.name = `he:${it.id}`;
+              if (it.id === 'hammer') {
+                const woodMat = new THREE.MeshStandardMaterial({ color: 0x7c4a21, roughness: 0.82 });
+                const steelMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.82, roughness: 0.32 });
+                const handle = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.036, 0.042), woodMat);
+                handle.position.set(-0.04, 0.018, 0);
+                const head = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.052, 0.16), steelMat);
+                head.position.set(0.14, 0.026, 0);
+                ig.add(handle, head);
+                ig.rotation.y = 0.32;
+              } else if (it.id === 'pliers') {
+                const gripMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.6 });
+                const steelMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.86, roughness: 0.28 });
+                const g1 = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.024, 0.03), gripMat);
+                g1.position.set(-0.06, 0.014, -0.026);
+                g1.rotation.y = -0.14;
+                const g2 = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.024, 0.03), gripMat);
+                g2.position.set(-0.06, 0.014, 0.026);
+                g2.rotation.y = 0.14;
+                const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.028, 0.055), steelMat);
+                jaw.position.set(0.08, 0.016, 0);
+                ig.add(g1, g2, jaw);
+                ig.rotation.y = -0.45;
+              } else {
+                const isRed = it.id === 'red_key';
+                const kMat = new THREE.MeshStandardMaterial({
+                  color: isRed ? 0xef4444 : 0xcbd5e1,
+                  emissive: isRed ? 0x991b1b : 0x334155,
+                  emissiveIntensity: isRed ? 0.85 : 0.45,
+                  metalness: isRed ? 0.55 : 0.88,
+                  roughness: 0.28,
+                });
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.022, 8, 14), kMat);
+                ring.rotation.x = Math.PI / 2;
+                ring.position.set(-0.08, 0.022, 0);
+                const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.026, 0.036), kMat);
+                shaft.position.set(0.07, 0.022, 0);
+                const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.026, 0.062), kMat);
+                tooth.position.set(0.14, 0.022, 0.03);
+                ig.add(ring, shaft, tooth);
+              }
+              heGroup.add(ig);
+            }
+            house.extras.group.add(heGroup);
+          }
+
+          // Update code note position/visibility
+          const cnObj = heGroup.getObjectByName('he:codeNote');
+          if (cnObj) {
+            const cn = he.codeNote;
+            if (cn.drawerId) {
+              const dr = house.drawers?.get(cn.drawerId);
+              const slide = dr ? dr.currentSlide : 0;
+              cnObj.visible = slide > 0.03;
+              cnObj.position.set(
+                cn.x + (dr ? dr.def.slideDirX * slide : 0),
+                cn.y + 0.01,
+                cn.z + (dr ? dr.def.slideDirZ * slide : 0),
+              );
+            } else {
+              cnObj.visible = true;
+              cnObj.position.set(cn.x, cn.y + 0.01, cn.z);
+            }
+          }
+
+          // Update escape tool/key positions & drawer sliding
+          for (const it of he.items) {
+            const obj = heGroup.getObjectByName(`he:${it.id}`);
+            if (!obj) continue;
+            if (it.collected) {
+              obj.visible = false;
+              continue;
+            }
+            if (it.drawerId) {
+              const dr = house.drawers?.get(it.drawerId);
+              const slide = dr ? dr.currentSlide : 0;
+              obj.visible = slide > 0.03;
+              obj.position.set(
+                it.x + (dr ? dr.def.slideDirX * slide : 0),
+                it.y,
+                it.z + (dr ? dr.def.slideDirZ * slide : 0),
+              );
+            } else {
+              obj.visible = true;
+              obj.position.set(it.x, it.y, it.z);
+            }
+          }
+
+          // Animate heavy wooden exit door rig (LEDs red->green, falling locks, blinking alarm, double swing)
+          const er = house.exitDoorRig;
+          if (er) {
+            const setLed = (mat: THREE.MeshStandardMaterial, ok: boolean, blink = false) => {
+              const hex = ok ? 0x22c55e : 0xef4444;
+              mat.color.setHex(hex);
+              mat.emissive.setHex(hex);
+              mat.emissiveIntensity = ok ? 1.85 : blink ? (Math.sin(elapsed * 7.5) > 0 ? 2.2 : 0.25) : 1.5;
+            };
+            setLed(er.ledMats.planks, he.planksRemoved);
+            setLed(er.ledMats.chain, he.chainRemoved);
+            setLed(er.ledMats.keypad, he.keypadSolved);
+            setLed(er.ledMats.alarm, he.alarmCut);
+            setLed(er.ledMats.red_lock, he.redLockOpened);
+
+            er.keypadScreenMat.color.setHex(he.keypadSolved ? 0x166534 : 0x7f1d1d);
+            er.keypadScreenMat.emissive.setHex(he.keypadSolved ? 0x22c55e : 0xef4444);
+
+            setLed(er.alarmBulbMats[0], he.alarmCut, true);
+            setLed(er.alarmBulbMats[1], he.alarmCut, true);
+
+            er.planksFall = THREE.MathUtils.damp(er.planksFall, he.planksRemoved ? 1 : 0, 7, dt);
+            er.planksGroup.position.y = -0.82 * er.planksFall;
+            er.planksGroup.position.z = -0.16 - 0.34 * er.planksFall;
+            er.planksGroup.rotation.x = -1.35 * er.planksFall;
+
+            er.chainFall = THREE.MathUtils.damp(er.chainFall, he.chainRemoved ? 1 : 0, 8, dt);
+            er.chainGroup.position.y = 1.32 - 1.24 * er.chainFall;
+            er.chainGroup.position.z = -0.17 - 0.28 * er.chainFall;
+            er.chainGroup.rotation.x = -1.4 * er.chainFall;
+
+            er.redLockFall = THREE.MathUtils.damp(er.redLockFall, he.redLockOpened ? 1 : 0, 8.5, dt);
+            er.redLockGroup.position.y = 1.0 - 0.9 * er.redLockFall;
+            er.redLockGroup.position.z = -0.21 - 0.26 * er.redLockFall;
+            er.redLockGroup.rotation.x = -1.4 * er.redLockFall;
+
+            er.wireDrop = THREE.MathUtils.damp(er.wireDrop, he.alarmCut ? 1 : 0, 9, dt);
+            er.alarmWire.rotation.z = Math.PI / 2 - 1.05 * er.wireDrop;
+            er.alarmWire.position.y = -0.08 - 0.22 * er.wireDrop;
+
+            const allOpen = state.exitUnlocked || he.doorOpen;
+            er.signMat.emissive.setHex(allOpen ? 0x16a34a : 0x9b2222);
+            er.exitLight.color.setHex(allOpen ? 0x22c55e : 0xc93535);
+            const targetSwing = allOpen ? Math.PI * 0.46 : 0;
+            er.doorOpenAngle = THREE.MathUtils.damp(er.doorOpenAngle, targetSwing, 3.2, dt);
+            er.leftPivot.rotation.y = er.doorOpenAngle;
+            er.rightPivot.rotation.y = -er.doorOpenAngle;
+          }
+        } else if (heGroup) {
+          house.extras.group.remove(heGroup);
+        }
+      }
+
       // 2. Drift dust particles
       house.dustPoints.rotation.y = elapsed * 0.012;
       house.dustPoints.position.y = Math.sin(elapsed * 0.35) * 0.08;
@@ -1735,6 +2120,20 @@ export function HorrorViewport({
           rig.targetAngle = isOpen ? openAngle : 0;
           rig.currentAngle = THREE.MathUtils.damp(rig.currentAngle, rig.targetAngle, 8.5, dt);
           rig.pivot.rotation.y = rig.currentAngle;
+        }
+      }
+
+      // 3b. Smooth sliding drawers (House map)
+      if (house.drawers) {
+        for (const [drawerId, dr] of house.drawers.entries()) {
+          const isOpen = Boolean(state.drawers?.[drawerId]);
+          dr.targetSlide = isOpen ? dr.def.maxSlide : 0;
+          dr.currentSlide = THREE.MathUtils.damp(dr.currentSlide, dr.targetSlide, 9.5, dt);
+          dr.group.position.set(
+            dr.def.x + dr.def.slideDirX * dr.currentSlide,
+            dr.def.y,
+            dr.def.z + dr.def.slideDirZ * dr.currentSlide,
+          );
         }
       }
 
@@ -2196,6 +2595,7 @@ export function HorrorViewport({
           curPrompt = computeNearestPrompt();
           emitHudIfChanged();
         }
+        heldCig.update(dt, elapsed, Math.hypot(kin.vx, kin.vz) > 0.25 && !isHiding);
       } else {
         // Atmospheric flythrough on Home / Lobby (normal clear visibility)
         const fogExp = scene.fog as THREE.FogExp2;
@@ -2439,29 +2839,74 @@ export function HorrorViewport({
         crawlerInitialized = false;
       }
 
-      const exState = state.extraMonster;
-      if (state.phase === 'exploring' && exState && exState.active && activeMap.id === 'house') {
+      const exList =
+        state.extraMonsters && state.extraMonsters.length > 0
+          ? state.extraMonsters
+          : state.extraMonster
+            ? [state.extraMonster]
+            : [];
+      const byState = exList.find((m) => m.kind === 'behind_you' && m.active) ?? null;
+      if (
+        state.phase === 'exploring' &&
+        byState &&
+        (activeMap.id === 'house' || activeMap.id === 'school' || activeMap.id === 'hospital')
+      ) {
         behindYou.root.visible = true;
         if (!byInit) {
-          byX = exState.x;
-          byY = exState.y;
-          byZ = exState.z;
-          byYaw = exState.yaw;
+          byX = byState.x;
+          byY = byState.y;
+          byZ = byState.z;
+          byYaw = byState.yaw;
           byInit = true;
         } else {
-          byX = THREE.MathUtils.damp(byX, exState.x, 12, dt);
-          byY = THREE.MathUtils.damp(byY, exState.y, 12, dt);
-          byZ = THREE.MathUtils.damp(byZ, exState.z, 12, dt);
-          byYaw += angleDiff(exState.yaw, byYaw) * Math.min(1, dt * 10);
+          byX = THREE.MathUtils.damp(byX, byState.x, 12, dt);
+          byY = THREE.MathUtils.damp(byY, byState.y, 12, dt);
+          byZ = THREE.MathUtils.damp(byZ, byState.z, 12, dt);
+          byYaw += angleDiff(byState.yaw, byYaw) * Math.min(1, dt * 10);
         }
         behindYou.root.position.set(byX, byY, byZ);
         behindYou.root.rotation.y = byYaw;
-        behindYou.update(elapsed, exState.watched, exState.phase);
+        const byAnimPhase =
+          byState.phase === 'lurk' ||
+          byState.phase === 'stalk' ||
+          byState.phase === 'warning' ||
+          byState.phase === 'strike'
+            ? byState.phase
+            : 'stalk';
+        behindYou.update(elapsed, byState.watched, byAnimPhase);
       } else {
         behindYou.root.visible = false;
         byInit = false;
       }
 
+      const dkState = exList.find((m) => m.kind === 'doorkeeper' && m.active) ?? null;
+      if (
+        state.phase === 'exploring' &&
+        dkState &&
+        (activeMap.id === 'house' || activeMap.id === 'school' || activeMap.id === 'hospital')
+      ) {
+        doorkeeper.root.visible = true;
+        if (!dkInit) {
+          dkX = dkState.x;
+          dkY = dkState.y;
+          dkZ = dkState.z;
+          dkYaw = dkState.yaw;
+          dkInit = true;
+        } else {
+          dkX = THREE.MathUtils.damp(dkX, dkState.x, 12, dt);
+          dkY = THREE.MathUtils.damp(dkY, dkState.y, 12, dt);
+          dkZ = THREE.MathUtils.damp(dkZ, dkState.z, 12, dt);
+          dkYaw += angleDiff(dkState.yaw, dkYaw) * Math.min(1, dt * 10);
+        }
+        doorkeeper.root.position.set(dkX, dkY, dkZ);
+        doorkeeper.root.rotation.y = dkYaw;
+        doorkeeper.update(dt, elapsed, dkState.phase, dkState.speed ?? 0);
+      } else {
+        doorkeeper.root.visible = false;
+        dkInit = false;
+      }
+
+      extraDecor.update(dt, elapsed);
       renderer.render(scene, camera);
 
       if (isSoftwareGl) {
@@ -2522,6 +2967,12 @@ export function HorrorViewport({
       crawler.dispose();
       scene.remove(behindYou.root);
       behindYou.dispose();
+      scene.remove(doorkeeper.root);
+      doorkeeper.dispose();
+      camera.remove(heldCig.group);
+      heldCig.dispose();
+      scene.remove(extraDecor.group);
+      extraDecor.dispose();
       house.dispose();
       textures.dispose();
       renderer.dispose();

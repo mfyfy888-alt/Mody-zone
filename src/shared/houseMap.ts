@@ -10,6 +10,7 @@ export const WALK_SPEED = 3.5;
 export const SPRINT_SPEED = 5.4;
 export const DOOR_INTERACT_DIST = 2.6;
 export const WARDROBE_INTERACT_DIST = 2.4;
+export const DRAWER_INTERACT_DIST = 2.3;
 
 export interface AABB {
   minX: number;
@@ -61,6 +62,29 @@ export interface WardrobeDef {
   width: number; // width along front opening
   depth: number; // depth back-to-front
   facingYaw: number; // direction outward from wardrobe (0 = -Z, PI = +Z, -PI/2 = +X, PI/2 = -X)
+}
+
+export interface DrawerDef {
+  id: string;
+  floor?: number;
+  parentFurnitureId: string;
+  labelAr: string;
+  /** Center X/Z of the drawer tray when closed */
+  x: number;
+  z: number;
+  /** Exact Y of the INNER bottom surface where items rest inside the drawer */
+  y: number;
+  /** Width perpendicular to slide direction */
+  width: number;
+  /** Depth along slide direction */
+  depth: number;
+  /** Height of the drawer side walls */
+  height: number;
+  /** Unit slide vector pointing outward toward the room */
+  slideDirX: 1 | -1 | 0;
+  slideDirZ: 1 | -1 | 0;
+  /** Maximum slide distance in meters when open */
+  maxSlide: number;
 }
 
 export interface RoomDef {
@@ -275,6 +299,121 @@ export const FURNITURE: FurnitureDef[] = [
   { id: 'f-stu-desk', kind: 'desk', x: 11.2, z: 11.6, w: 2.0, d: 1.0, h: 0.8, rotationY: 0, collides: true },
   { id: 'f-stu-ch', kind: 'chair', x: 11.2, z: 12.6, w: 0.6, d: 0.6, h: 0.95, rotationY: Math.PI, collides: false },
   { id: 'f-stu-bs', kind: 'bookshelf', x: 8.2, z: 13.3, w: 2.0, d: 0.65, h: 2.6, rotationY: 0, collides: true },
+];
+
+export const HOUSE_DRAWERS: DrawerDef[] = [
+  // Bedroom nightstand (f-ns: x=-10.8, z=-13.2, w=0.70, d=0.65, h=0.70)
+  {
+    id: 'dr-bed-ns',
+    floor: 0,
+    parentFurnitureId: 'f-ns',
+    labelAr: 'درج الكومودينو',
+    x: -10.8,
+    z: -13.2,
+    y: 0.42,
+    width: 0.56,
+    depth: 0.54,
+    height: 0.19,
+    slideDirX: 0,
+    slideDirZ: 1,
+    maxSlide: 0.4,
+  },
+  // Bedroom cabinet (f-bed-cab: x=-7.5, z=-13.2, w=1.40, d=0.70, h=1.20)
+  {
+    id: 'dr-bed-cab',
+    floor: 0,
+    parentFurnitureId: 'f-bed-cab',
+    labelAr: 'درج خزانة غرفة النوم',
+    x: -7.5,
+    z: -13.2,
+    y: 0.86,
+    width: 1.24,
+    depth: 0.58,
+    height: 0.22,
+    slideDirX: 0,
+    slideDirZ: 1,
+    maxSlide: 0.44,
+  },
+  // Dining cabinet (f-din-cab: x=11.0, z=-13.3, w=2.20, d=0.65, h=1.15)
+  {
+    id: 'dr-din-cab',
+    floor: 0,
+    parentFurnitureId: 'f-din-cab',
+    labelAr: 'درج بوفيه الطعام',
+    x: 11.0,
+    z: -13.3,
+    y: 0.82,
+    width: 2.0,
+    depth: 0.54,
+    height: 0.21,
+    slideDirX: 0,
+    slideDirZ: 1,
+    maxSlide: 0.42,
+  },
+  // Kitchen counter (f-kit-cnt1: x=-15.3, z=3.8, w=0.85, d=4.40, h=0.92)
+  {
+    id: 'dr-kit-cnt',
+    floor: 0,
+    parentFurnitureId: 'f-kit-cnt1',
+    labelAr: 'درج كاونتر المطبخ',
+    x: -15.3,
+    z: 4.8,
+    y: 0.64,
+    width: 0.78,
+    depth: 0.72,
+    height: 0.17,
+    slideDirX: 1,
+    slideDirZ: 0,
+    maxSlide: 0.44,
+  },
+  // Foyer north console table (f-foy-con1: x=-4.9, z=1.5, w=0.70, d=1.60, h=0.90)
+  {
+    id: 'dr-foy-con1',
+    floor: 0,
+    parentFurnitureId: 'f-foy-con1',
+    labelAr: 'درج كونسول البهو',
+    x: -4.9,
+    z: 1.5,
+    y: 0.66,
+    width: 1.24,
+    depth: 0.56,
+    height: 0.14,
+    slideDirX: 1,
+    slideDirZ: 0,
+    maxSlide: 0.38,
+  },
+  // Living room cabinet (f-liv-cab: x=13.8, z=1.2, w=1.80, d=0.60, h=0.95)
+  {
+    id: 'dr-liv-cab',
+    floor: 0,
+    parentFurnitureId: 'f-liv-cab',
+    labelAr: 'درج دولاب الصالة',
+    x: 13.8,
+    z: 1.2,
+    y: 0.64,
+    width: 1.62,
+    depth: 0.5,
+    height: 0.2,
+    slideDirX: 0,
+    slideDirZ: 1,
+    maxSlide: 0.38,
+  },
+  // Study desk (f-stu-desk: x=11.2, z=11.6, w=2.00, d=1.00, h=0.80) — slides north away from chair
+  {
+    id: 'dr-stu-desk',
+    floor: 0,
+    parentFurnitureId: 'f-stu-desk',
+    labelAr: 'درج مكتب الدراسة',
+    x: 11.2,
+    z: 11.6,
+    y: 0.56,
+    width: 1.58,
+    depth: 0.8,
+    height: 0.14,
+    slideDirX: 0,
+    slideDirZ: -1,
+    maxSlide: 0.42,
+  },
 ];
 
 export const WALL_SCONCES: SconceDef[] = [

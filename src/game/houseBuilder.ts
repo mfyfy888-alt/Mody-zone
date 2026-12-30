@@ -5,6 +5,7 @@ import {
   DOORS,
   EXIT_DOOR,
   FURNITURE,
+  HOUSE_DRAWERS,
   HOUSE_HALF_D,
   HOUSE_HALF_W,
   ROOMS,
@@ -13,6 +14,7 @@ import {
   WALLS,
   WARDROBES,
   type DoorDef,
+  type DrawerDef,
   type FurnitureDef,
   type WardrobeDef,
 } from '../shared/houseMap';
@@ -61,11 +63,39 @@ export interface SconceRig {
   phase: number;
 }
 
+export interface DrawerRig {
+  def: DrawerDef;
+  group: THREE.Group;
+  currentSlide: number;
+  targetSlide: number;
+}
+
+export interface HouseExitDoorRig {
+  leftPivot: THREE.Group;
+  rightPivot: THREE.Group;
+  planksGroup: THREE.Group;
+  chainGroup: THREE.Group;
+  redLockGroup: THREE.Group;
+  alarmWire: THREE.Mesh;
+  alarmBulbMats: THREE.MeshStandardMaterial[];
+  keypadScreenMat: THREE.MeshStandardMaterial;
+  ledMats: Record<'planks' | 'chain' | 'keypad' | 'alarm' | 'red_lock', THREE.MeshStandardMaterial>;
+  signMat: THREE.MeshStandardMaterial;
+  exitLight: THREE.PointLight;
+  doorOpenAngle: number;
+  planksFall: number;
+  chainFall: number;
+  redLockFall: number;
+  wireDrop: number;
+}
+
 export interface BuiltHouse {
   group: THREE.Group;
   floorGroups?: THREE.Group[];
   doors: Map<string, DoorRig>;
   wardrobes: Map<string, WardrobeRig>;
+  drawers?: Map<string, DrawerRig>;
+  exitDoorRig?: HouseExitDoorRig;
   sconces: SconceRig[];
   dustPoints: THREE.Points;
   dispose: () => void;
@@ -389,68 +419,251 @@ export function buildAbandonedHouse(
     });
   }
 
-  // 5. Locked Exit Door (South Wall of Main Foyer)
+  // 5. Heavy Wooden Exit Door with 5 Visible Escape Locks (South Wall of Main Foyer)
   const exitGroup = new THREE.Group();
   exitGroup.position.set(EXIT_DOOR.x, 0, EXIT_DOOR.z - 0.22);
-  const exitFramePostGeo = trackGeo(new THREE.BoxGeometry(0.18, EXIT_DOOR.height + 0.1, 0.26));
-  const exitFrameTopGeo = trackGeo(new THREE.BoxGeometry(EXIT_DOOR.width + 0.36, 0.2, 0.28));
+  const exitW = EXIT_DOOR.width;
+  const exitH = EXIT_DOOR.height;
+  const leafW = exitW / 2 - 0.025;
+
+  const exitFramePostGeo = trackGeo(new THREE.BoxGeometry(0.24, exitH + 0.14, 0.34));
+  const exitFrameTopGeo = trackGeo(new THREE.BoxGeometry(exitW + 0.56, 0.24, 0.36));
   const exitPostL = new THREE.Mesh(exitFramePostGeo, rustedIronMat);
-  exitPostL.position.set(-EXIT_DOOR.width / 2 - 0.06, EXIT_DOOR.height / 2, 0);
+  exitPostL.position.set(-exitW / 2 - 0.1, exitH / 2, 0);
   const exitPostR = new THREE.Mesh(exitFramePostGeo, rustedIronMat);
-  exitPostR.position.set(EXIT_DOOR.width / 2 + 0.06, EXIT_DOOR.height / 2, 0);
+  exitPostR.position.set(exitW / 2 + 0.1, exitH / 2, 0);
   const exitTop = new THREE.Mesh(exitFrameTopGeo, rustedIronMat);
-  exitTop.position.set(0, EXIT_DOOR.height + 0.05, 0);
+  exitTop.position.set(0, exitH + 0.08, 0);
+  const threshold = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(exitW + 0.4, 0.06, 0.44)), rustedIronMat);
+  threshold.position.set(0, 0.03, -0.05);
 
-  const exitLeafGeo = trackGeo(new THREE.BoxGeometry(EXIT_DOOR.width / 2 - 0.03, EXIT_DOOR.height, 0.14));
-  const exitLeafL = new THREE.Mesh(exitLeafGeo, darkWoodMat);
-  exitLeafL.position.set(-EXIT_DOOR.width / 4, EXIT_DOOR.height / 2, 0);
-  const exitLeafR = new THREE.Mesh(exitLeafGeo, darkWoodMat);
-  exitLeafR.position.set(EXIT_DOOR.width / 4, EXIT_DOOR.height / 2, 0);
+  // Heavy dark-oak double door leaves hinged at outer edges so both swing open smoothly
+  const heavyWoodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b2416, roughness: 0.82, metalness: 0.08 }));
+  const exitLeafGeo = trackGeo(new THREE.BoxGeometry(leafW, exitH - 0.04, 0.18));
+  const strapGeo = trackGeo(new THREE.BoxGeometry(leafW - 0.06, 0.085, 0.03));
+  const handleBarGeo = trackGeo(new THREE.BoxGeometry(0.05, 0.32, 0.06));
 
-  // Heavy iron locking bar & padlock
-  const barGeo = trackGeo(new THREE.BoxGeometry(EXIT_DOOR.width - 0.15, 0.12, 0.08));
-  const bar = new THREE.Mesh(barGeo, rustedIronMat);
-  bar.position.set(0, 1.18, -0.11);
-  const lockBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.28, 0.1)), brassMat);
-  lockBody.position.set(0, 1.06, -0.15);
-  const lockShackle = new THREE.Mesh(
-    trackGeo(new THREE.TorusGeometry(0.08, 0.025, 8, 16, Math.PI)),
-    rustedIronMat,
+  const leftPivot = new THREE.Group();
+  leftPivot.position.set(-exitW / 2, 0, 0);
+  const exitLeafL = new THREE.Mesh(exitLeafGeo, heavyWoodMat);
+  exitLeafL.position.set(leafW / 2, exitH / 2, 0);
+  const lStrap1 = new THREE.Mesh(strapGeo, rustedIronMat);
+  lStrap1.position.set(leafW / 2, 2.08, -0.1);
+  const lStrap2 = new THREE.Mesh(strapGeo, rustedIronMat);
+  lStrap2.position.set(leafW / 2, 0.56, -0.1);
+  const lHandle = new THREE.Mesh(handleBarGeo, brassMat);
+  lHandle.position.set(leafW - 0.14, 1.15, -0.12);
+  leftPivot.add(exitLeafL, lStrap1, lStrap2, lHandle);
+
+  const rightPivot = new THREE.Group();
+  rightPivot.position.set(exitW / 2, 0, 0);
+  const exitLeafR = new THREE.Mesh(exitLeafGeo, heavyWoodMat);
+  exitLeafR.position.set(-leafW / 2, exitH / 2, 0);
+  const rStrap1 = new THREE.Mesh(strapGeo, rustedIronMat);
+  rStrap1.position.set(-leafW / 2, 2.08, -0.1);
+  const rStrap2 = new THREE.Mesh(strapGeo, rustedIronMat);
+  rStrap2.position.set(-leafW / 2, 0.56, -0.1);
+  const rHandle = new THREE.Mesh(handleBarGeo, brassMat);
+  rHandle.position.set(-leafW + 0.14, 1.15, -0.12);
+  rightPivot.add(exitLeafR, rStrap1, rStrap2, rHandle);
+
+  // 5 Top-row status indicator LEDs (Red = locked, Green = cleared)
+  const makeLedMat = () =>
+    trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xef4444,
+        emissive: new THREE.Color(0xef4444),
+        emissiveIntensity: 1.8,
+        roughness: 0.25,
+      }),
+    );
+  const ledGeo = trackGeo(new THREE.SphereGeometry(0.055, 10, 10));
+  const ledKeys: Array<'planks' | 'chain' | 'keypad' | 'alarm' | 'red_lock'> = [
+    'planks',
+    'chain',
+    'keypad',
+    'alarm',
+    'red_lock',
+  ];
+  const ledMats = {} as Record<'planks' | 'chain' | 'keypad' | 'alarm' | 'red_lock', THREE.MeshStandardMaterial>;
+  ledKeys.forEach((lk, idx) => {
+    const lm = makeLedMat();
+    ledMats[lk] = lm;
+    const led = new THREE.Mesh(ledGeo, lm);
+    led.position.set(-0.76 + idx * 0.38, exitH + 0.08, -0.2);
+    exitGroup.add(led);
+  });
+
+  // (1) Two nailed wooden planks across the center (removed with Hammer)
+  const planksGroup = new THREE.Group();
+  planksGroup.position.set(0, 0, -0.16);
+  const plankWoodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x8a643b, roughness: 0.9 }));
+  const plankGeo = trackGeo(new THREE.BoxGeometry(exitW - 0.12, 0.17, 0.055));
+  const nailGeo = trackGeo(new THREE.CylinderGeometry(0.02, 0.02, 0.07, 6));
+  const pUpper = new THREE.Mesh(plankGeo, plankWoodMat);
+  pUpper.position.set(0, 1.72, 0);
+  pUpper.rotation.z = 0.09;
+  const pLower = new THREE.Mesh(plankGeo, plankWoodMat);
+  pLower.position.set(0, 0.86, 0.01);
+  pLower.rotation.z = -0.08;
+  planksGroup.add(pUpper, pLower);
+  for (const py of [1.72, 0.86]) {
+    for (const px of [-0.88, -0.78, 0.78, 0.88]) {
+      const nail = new THREE.Mesh(nailGeo, rustedIronMat);
+      nail.rotation.x = Math.PI / 2;
+      nail.position.set(px, py + (py > 1 ? px * 0.08 : -px * 0.07), -0.02);
+      planksGroup.add(nail);
+    }
+  }
+
+  // (2) Heavy iron chain & iron padlock across handles (removed with Padlock Key)
+  const chainGroup = new THREE.Group();
+  chainGroup.position.set(0, 1.32, -0.17);
+  const chainLinkGeo = trackGeo(new THREE.TorusGeometry(0.055, 0.016, 6, 12));
+  for (let i = -5; i <= 5; i++) {
+    const link = new THREE.Mesh(chainLinkGeo, rustedIronMat);
+    link.position.set(i * 0.095, -Math.abs(i) * 0.01, i % 2 === 0 ? 0 : -0.015);
+    link.rotation.y = i % 2 === 0 ? 0 : Math.PI / 2;
+    chainGroup.add(link);
+  }
+  const ironPadBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 0.2, 0.08)), rustedIronMat);
+  ironPadBody.position.set(0, -0.15, -0.04);
+  const ironPadShackle = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.055, 0.018, 8, 14, Math.PI)),
+    brassMat,
   );
-  lockShackle.position.set(0, 1.2, -0.15);
+  ironPadShackle.position.set(0, -0.04, -0.04);
+  chainGroup.add(ironPadBody, ironPadShackle);
 
-  // Glowing red Exit Sign above door
-  const signGeo = trackGeo(new THREE.BoxGeometry(1.45, 0.44, 0.12));
+  // (3) 4-digit keypad on right door frame post (solved with code from paper)
+  const keypadGroup = new THREE.Group();
+  keypadGroup.position.set(exitW / 2 + 0.14, 1.44, -0.2);
+  const kpBody = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.28, 0.42, 0.09)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0x262a30, metalness: 0.65, roughness: 0.42 })),
+  );
+  const keypadScreenMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x7f1d1d,
+      emissive: new THREE.Color(0xef4444),
+      emissiveIntensity: 1.1,
+      roughness: 0.2,
+    }),
+  );
+  const kpScreen = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 0.09, 0.02)), keypadScreenMat);
+  kpScreen.position.set(0, 0.12, -0.048);
+  const btnGeo = trackGeo(new THREE.BoxGeometry(0.042, 0.042, 0.02));
+  const btnMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.4, metalness: 0.3 }));
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 3; col++) {
+      const btn = new THREE.Mesh(btnGeo, btnMat);
+      btn.position.set(-0.06 + col * 0.06, 0.01 - row * 0.056, -0.048);
+      keypadGroup.add(btn);
+    }
+  }
+  keypadGroup.add(kpBody, kpScreen);
+
+  // (4) Alarm box with 2 blinking red bulbs & wire on left door frame post (cut with Pliers)
+  const alarmGroup = new THREE.Group();
+  alarmGroup.position.set(-exitW / 2 - 0.14, 1.56, -0.2);
+  const alarmBox = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.28, 0.36, 0.1)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0x33363b, metalness: 0.58, roughness: 0.48 })),
+  );
+  const alarmBulbMat1 = makeLedMat();
+  const alarmBulbMat2 = makeLedMat();
+  const aBulbGeo = trackGeo(new THREE.SphereGeometry(0.055, 10, 10));
+  const aBulb1 = new THREE.Mesh(aBulbGeo, alarmBulbMat1);
+  aBulb1.position.set(-0.065, 0.06, -0.06);
+  const aBulb2 = new THREE.Mesh(aBulbGeo, alarmBulbMat2);
+  aBulb2.position.set(0.065, 0.06, -0.06);
+  const alarmWire = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.016, 0.016, 0.54, 8)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.55 })),
+  );
+  alarmWire.rotation.z = Math.PI / 2;
+  alarmWire.position.set(0.32, -0.08, -0.02);
+  alarmGroup.add(alarmBox, aBulb1, aBulb2, alarmWire);
+
+  // (5) Big crimson master Red Lock at lower center seam (opened with Red Key)
+  const redLockGroup = new THREE.Group();
+  redLockGroup.position.set(0, 1.0, -0.21);
+  const redLockMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      emissive: new THREE.Color(0x7f1d1d),
+      emissiveIntensity: 0.65,
+      metalness: 0.38,
+      roughness: 0.32,
+    }),
+  );
+  const rBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.28, 0.1)), redLockMat);
+  const rShackle = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.075, 0.024, 8, 16, Math.PI)),
+    brassMat,
+  );
+  rShackle.position.set(0, 0.15, 0);
+  const rKeyhole = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.026, 0.026, 0.02, 10)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.9 })),
+  );
+  rKeyhole.rotation.x = Math.PI / 2;
+  rKeyhole.position.set(0, -0.02, -0.052);
+  redLockGroup.add(rBody, rShackle, rKeyhole);
+
+  // Glowing Exit Sign above door (turns bright green when all 5 locks cleared)
+  const signGeo = trackGeo(new THREE.BoxGeometry(1.55, 0.46, 0.12));
   const signMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.exitSign,
       emissive: new THREE.Color(0x9b2222),
       emissiveMap: textures.exitSign,
-      emissiveIntensity: 1.45,
+      emissiveIntensity: 1.5,
       roughness: 0.4,
     }),
   );
   const signMesh = new THREE.Mesh(signGeo, signMat);
-  signMesh.position.set(0, EXIT_DOOR.height + 0.48, -0.05);
-  // Rotate so the Arabic text faces -Z (into the foyer)
+  signMesh.position.set(0, exitH + 0.52, -0.05);
   signMesh.rotation.y = Math.PI;
 
-  const exitLight = new THREE.PointLight(0xb83030, 3.8, 9, 1.8);
-  exitLight.position.set(0, EXIT_DOOR.height + 0.35, -0.65);
+  const exitLight = new THREE.PointLight(0xc93535, 4.4, 10, 1.7);
+  exitLight.position.set(0, exitH + 0.35, -0.8);
 
   exitGroup.add(
     exitPostL,
     exitPostR,
     exitTop,
-    exitLeafL,
-    exitLeafR,
-    bar,
-    lockBody,
-    lockShackle,
+    threshold,
+    leftPivot,
+    rightPivot,
+    planksGroup,
+    chainGroup,
+    keypadGroup,
+    alarmGroup,
+    redLockGroup,
     signMesh,
     exitLight,
   );
   g0.add(exitGroup);
+
+  const exitDoorRig: HouseExitDoorRig = {
+    leftPivot,
+    rightPivot,
+    planksGroup,
+    chainGroup,
+    redLockGroup,
+    alarmWire,
+    alarmBulbMats: [alarmBulbMat1, alarmBulbMat2],
+    keypadScreenMat,
+    ledMats,
+    signMat,
+    exitLight,
+    doorOpenAngle: 0,
+    planksFall: 0,
+    chainFall: 0,
+    redLockFall: 0,
+    wireDrop: 0,
+  };
 
   // 6. Hiding Wardrobes (7 interactive slatted cabinets)
   const wardrobes = new Map<string, WardrobeRig>();
@@ -639,6 +852,61 @@ export function buildAbandonedHouse(
             fg.add(base, wax);
           }
         }
+        if (f.kind === 'desk' || f.kind === 'consoleTable') {
+          const apronDrawer = HOUSE_DRAWERS.find((dr) => dr.parentFurnitureId === f.id);
+          if (apronDrawer) {
+            // Side & back apron box around the sliding drawer beneath the tabletop
+            const apronH = apronDrawer.height + 0.04;
+            const apronY = apronDrawer.y + apronH / 2 - 0.02;
+            const apronMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x16110e, roughness: 0.96 }));
+            const back = new THREE.Mesh(
+              trackGeo(
+                new THREE.BoxGeometry(
+                  apronDrawer.slideDirX !== 0 ? 0.04 : apronDrawer.width + 0.06,
+                  apronH,
+                  apronDrawer.slideDirZ !== 0 ? 0.04 : apronDrawer.width + 0.06,
+                ),
+              ),
+              darkWoodMat,
+            );
+            back.position.set(
+              -apronDrawer.slideDirX * (apronDrawer.depth / 2 + 0.02),
+              apronY,
+              -apronDrawer.slideDirZ * (apronDrawer.depth / 2 + 0.02),
+            );
+            fg.add(back);
+            const floorPlate = new THREE.Mesh(
+              trackGeo(
+                new THREE.BoxGeometry(
+                  apronDrawer.slideDirX !== 0 ? apronDrawer.depth + 0.04 : apronDrawer.width + 0.06,
+                  0.025,
+                  apronDrawer.slideDirZ !== 0 ? apronDrawer.depth + 0.04 : apronDrawer.width + 0.06,
+                ),
+              ),
+              apronMat,
+            );
+            floorPlate.position.set(0, apronDrawer.y - 0.033, 0);
+            fg.add(floorPlate);
+            for (const side of [-1, 1]) {
+              const sRail = new THREE.Mesh(
+                trackGeo(
+                  new THREE.BoxGeometry(
+                    apronDrawer.slideDirX !== 0 ? apronDrawer.depth + 0.04 : 0.035,
+                    apronH,
+                    apronDrawer.slideDirZ !== 0 ? apronDrawer.depth + 0.04 : 0.035,
+                  ),
+                ),
+                darkWoodMat,
+              );
+              if (apronDrawer.slideDirX !== 0) {
+                sRail.position.set(0, apronY, side * (apronDrawer.width / 2 + 0.02));
+              } else {
+                sRail.position.set(side * (apronDrawer.width / 2 + 0.02), apronY, 0);
+              }
+              fg.add(sRail);
+            }
+          }
+        }
         break;
       }
 
@@ -660,17 +928,52 @@ export function buildAbandonedHouse(
       }
 
       case 'counter': {
-        const body = new THREE.Mesh(
-          trackGeo(new THREE.BoxGeometry(f.w, f.h - 0.08, f.d)),
-          darkWoodMat,
-        );
-        body.position.y = (f.h - 0.08) / 2;
+        const cntDrawer = HOUSE_DRAWERS.find((dr) => dr.parentFurnitureId === f.id);
         const slab = new THREE.Mesh(
           trackGeo(new THREE.BoxGeometry(f.w + 0.06, 0.08, f.d + 0.06)),
           trackMat(new THREE.MeshStandardMaterial({ color: 0x52524e, roughness: 0.58 })),
         );
         slab.position.y = f.h - 0.04;
-        fg.add(body, slab);
+        if (cntDrawer) {
+          const bodyH = f.h - 0.08;
+          const zMin = -f.d / 2;
+          const zMax = f.d / 2;
+          const localCz = cntDrawer.z - f.z;
+          const cutHalf = cntDrawer.width / 2 + 0.02;
+          const cutMin = localCz - cutHalf;
+          const cutMax = localCz + cutHalf;
+          if (cutMin > zMin + 0.05) {
+            const len = cutMin - zMin;
+            const nBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, bodyH, len)), darkWoodMat);
+            nBody.position.set(0, bodyH / 2, zMin + len / 2);
+            fg.add(nBody);
+          }
+          if (zMax > cutMax + 0.05) {
+            const len = zMax - cutMax;
+            const sBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(f.w, bodyH, len)), darkWoodMat);
+            sBody.position.set(0, bodyH / 2, cutMax + len / 2);
+            fg.add(sBody);
+          }
+          const lowerH = Math.max(0.1, cntDrawer.y - 0.03);
+          const lower = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(f.w, lowerH, cutHalf * 2)),
+            darkWoodMat,
+          );
+          lower.position.set(0, lowerH / 2, localCz);
+          const backP = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(0.06, bodyH - lowerH, cutHalf * 2)),
+            trackMat(new THREE.MeshStandardMaterial({ color: 0x16110e, roughness: 0.96 })),
+          );
+          backP.position.set(-f.w / 2 + 0.03, lowerH + (bodyH - lowerH) / 2, localCz);
+          fg.add(lower, backP, slab);
+        } else {
+          const body = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(f.w, f.h - 0.08, f.d)),
+            darkWoodMat,
+          );
+          body.position.y = (f.h - 0.08) / 2;
+          fg.add(body, slab);
+        }
         break;
       }
 
@@ -763,19 +1066,58 @@ export function buildAbandonedHouse(
 
       case 'cabinet':
       case 'nightstand': {
-        const body = new THREE.Mesh(
-          trackGeo(new THREE.BoxGeometry(f.w, f.h - 0.14, f.d)),
-          darkWoodMat,
-        );
-        body.position.y = (f.h - 0.14) / 2 + 0.1;
+        const cabDrawer = HOUSE_DRAWERS.find((dr) => dr.parentFurnitureId === f.id);
         const top = new THREE.Mesh(
           trackGeo(new THREE.BoxGeometry(f.w + 0.08, 0.06, f.d + 0.08)),
           trimMat,
         );
         top.position.y = f.h - 0.03;
-        const knob = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.028, 8, 8)), brassMat);
-        knob.position.set(0, f.h * 0.55, f.d / 2 + 0.03);
-        fg.add(body, top, knob);
+        if (cabDrawer) {
+          const lowerTopY = cabDrawer.y - 0.03;
+          const lowerH = Math.max(0.08, lowerTopY - 0.1);
+          const lowerBody = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(f.w, lowerH, f.d)),
+            darkWoodMat,
+          );
+          lowerBody.position.y = 0.1 + lowerH / 2;
+          const upperH = Math.max(0.08, f.h - 0.06 - lowerTopY);
+          const sideThick = Math.max(0.04, (f.w - cabDrawer.width) / 2);
+          const cavityMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x16110e, roughness: 0.96 }));
+          const sideL = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(sideThick, upperH, f.d)),
+            darkWoodMat,
+          );
+          sideL.position.set(-f.w / 2 + sideThick / 2, lowerTopY + upperH / 2, 0);
+          const sideR = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(sideThick, upperH, f.d)),
+            darkWoodMat,
+          );
+          sideR.position.set(f.w / 2 - sideThick / 2, lowerTopY + upperH / 2, 0);
+          const backWall = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(f.w, upperH, 0.05)),
+            cavityMat,
+          );
+          backWall.position.set(0, lowerTopY + upperH / 2, -f.d / 2 + 0.025);
+          // 4 short wooden feet so cabinet/nightstand sits solid on the floor
+          const legGeo = trackGeo(new THREE.BoxGeometry(0.07, 0.1, 0.07));
+          for (const sx of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+              const leg = new THREE.Mesh(legGeo, trimMat);
+              leg.position.set(sx * (f.w / 2 - 0.05), 0.05, sz * (f.d / 2 - 0.05));
+              fg.add(leg);
+            }
+          }
+          fg.add(lowerBody, sideL, sideR, backWall, top);
+        } else {
+          const body = new THREE.Mesh(
+            trackGeo(new THREE.BoxGeometry(f.w, f.h - 0.14, f.d)),
+            darkWoodMat,
+          );
+          body.position.y = (f.h - 0.14) / 2 + 0.1;
+          const knob = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.028, 8, 8)), brassMat);
+          knob.position.set(0, f.h * 0.55, f.d / 2 + 0.03);
+          fg.add(body, top, knob);
+        }
         break;
       }
     }
@@ -785,6 +1127,64 @@ export function buildAbandonedHouse(
 
   for (const f of FURNITURE) {
     addFurniture(f, g0, 0, bookMatrices, bookColors);
+  }
+
+  // Interactive sliding hollow drawers on House ground-floor furniture
+  const drawers = new Map<string, DrawerRig>();
+  const drawerWoodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b2a1e, roughness: 0.85 }));
+  const drawerInsideMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x241911, roughness: 0.94 }));
+  const drawerFrontMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x4b3525, roughness: 0.72 }));
+  const drawerHandleBarGeo = trackGeo(new THREE.BoxGeometry(0.16, 0.022, 0.032));
+  const drawerKnobGeo = trackGeo(new THREE.SphereGeometry(0.026, 8, 8));
+
+  for (const d of HOUSE_DRAWERS) {
+    const dg = new THREE.Group();
+    dg.position.set(d.x, d.y, d.z);
+    dg.rotation.y = Math.atan2(d.slideDirX, d.slideDirZ);
+
+    const bottomThick = 0.02;
+    const wallThick = 0.022;
+    const frontThick = 0.028;
+
+    const bottom = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(d.width, bottomThick, d.depth)),
+      drawerInsideMat,
+    );
+    bottom.position.set(0, -bottomThick / 2, 0);
+
+    const sideGeo = trackGeo(new THREE.BoxGeometry(wallThick, d.height, d.depth - frontThick));
+    const leftWall = new THREE.Mesh(sideGeo, drawerWoodMat);
+    leftWall.position.set(-d.width / 2 + wallThick / 2, d.height / 2 - bottomThick, -frontThick / 2);
+    const rightWall = new THREE.Mesh(sideGeo, drawerWoodMat);
+    rightWall.position.set(d.width / 2 - wallThick / 2, d.height / 2 - bottomThick, -frontThick / 2);
+
+    const backWall = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(d.width, d.height, wallThick)),
+      drawerWoodMat,
+    );
+    backWall.position.set(0, d.height / 2 - bottomThick, -d.depth / 2 + wallThick / 2);
+
+    const frontPanel = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(d.width + 0.02, d.height + 0.025, frontThick)),
+      drawerFrontMat,
+    );
+    frontPanel.position.set(0, (d.height + 0.025) / 2 - bottomThick, d.depth / 2 + 0.004);
+
+    // Brass handle (wide bar for wider drawers, classic knob for small nightstand)
+    const handle =
+      d.width >= 0.9
+        ? new THREE.Mesh(drawerHandleBarGeo, brassMat)
+        : new THREE.Mesh(drawerKnobGeo, brassMat);
+    handle.position.set(0, (d.height + 0.025) / 2 - bottomThick, d.depth / 2 + frontThick / 2 + 0.022);
+
+    dg.add(bottom, leftWall, rightWall, backWall, frontPanel, handle);
+    g0.add(dg);
+    drawers.set(d.id, {
+      def: d,
+      group: dg,
+      currentSlide: 0,
+      targetSlide: 0,
+    });
   }
 
   if (bookMatrices.length > 0) {
@@ -936,6 +1336,251 @@ export function buildAbandonedHouse(
     pictureLight,
   );
   g0.add(portraitGroup);
+
+  // 7c. Larger Framed Poster right beside friend.jpg on North Foyer Wall (exact 881:1600 aspect ratio)
+  const posterTex = new THREE.TextureLoader().load(
+    '/assets/aistudio/WhatsApp_Image_2026-12-30_at_1.30.52_PM_5e81078a.jpeg',
+  );
+  posterTex.colorSpace = THREE.SRGBColorSpace;
+  posterTex.anisotropy = isMobile ? 2 : 4;
+  posterTex.minFilter = THREE.LinearMipmapLinearFilter;
+  posterTex.magFilter = THREE.LinearFilter;
+  ownedTextures.push(posterTex);
+
+  const posterGroup = new THREE.Group();
+  // Positioned left of friend.jpg (x=3.1, frame spans 2.75..3.45) and right of archway (x=1.5)
+  posterGroup.position.set(2.13, 1.66, 0.205);
+
+  const posterH = 1.78;
+  const posterW = posterH * (881 / 1600); // ~0.98m x 1.78m (~3x area of friend.jpg)
+  const pBorder = 0.032;
+
+  const posterBacking = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(posterW + pBorder * 2, posterH + pBorder * 2, 0.022)),
+    darkWoodMat,
+  );
+  posterBacking.position.z = -0.011;
+
+  const posterMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: posterTex,
+      roughness: 0.72,
+      metalness: 0.02,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: posterTex,
+      emissiveIntensity: 0.12,
+    }),
+  );
+  const posterPlane = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(posterW, posterH)),
+    posterMat,
+  );
+  posterPlane.position.z = 0.008;
+
+  // 4 thin brass mounting pins at corners
+  const pinGeo = trackGeo(new THREE.CylinderGeometry(0.014, 0.014, 0.016, 8));
+  pinGeo.rotateX(Math.PI / 2);
+  const pinOffsets: Array<[number, number]> = [
+    [-posterW / 2 + 0.04, posterH / 2 - 0.04],
+    [posterW / 2 - 0.04, posterH / 2 - 0.04],
+    [-posterW / 2 + 0.04, -posterH / 2 + 0.04],
+    [posterW / 2 - 0.04, -posterH / 2 + 0.04],
+  ];
+  for (const [px, py] of pinOffsets) {
+    const pin = new THREE.Mesh(pinGeo, brassMat);
+    pin.position.set(px, py, 0.014);
+    posterGroup.add(pin);
+  }
+
+  // Soft overhead brass bar light illuminating the larger poster
+  const pLampY = posterH / 2 + pBorder + 0.085;
+  const pShade = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.024, 0.034, 0.46, 10)),
+    brassMat,
+  );
+  pShade.rotation.z = Math.PI / 2;
+  pShade.position.set(0, pLampY, 0.15);
+  const pStrip = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.36, 0.012, 0.02)),
+    lampBulbMat,
+  );
+  pStrip.position.set(0, pLampY - 0.02, 0.145);
+
+  posterGroup.add(posterBacking, posterPlane, pShade, pStrip);
+  g0.add(posterGroup);
+
+  // 7d. Big Poster on the LEFT side of the House North Foyer Wall (facing spawn, exact 612:1600 ratio)
+  const leftPosterTex = new THREE.TextureLoader().load('/assets/aistudio/image_52925226.png');
+  leftPosterTex.colorSpace = THREE.SRGBColorSpace;
+  leftPosterTex.anisotropy = isMobile ? 2 : 4;
+  leftPosterTex.minFilter = THREE.LinearMipmapLinearFilter;
+  leftPosterTex.magFilter = THREE.LinearFilter;
+  ownedTextures.push(leftPosterTex);
+
+  const leftPosterGroup = new THREE.Group();
+  // Open front wall left of archway (arch ends at x=-1.5, console table is at x=-4.9, z=1.5)
+  leftPosterGroup.position.set(-3.05, 1.66, 0.205);
+
+  const lpH = 2.22;
+  const lpW = lpH * (612 / 1600); // ~0.85m x 2.22m exact native ratio
+  const lpBorder = 0.036;
+
+  const lpBacking = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(lpW + lpBorder * 2, lpH + lpBorder * 2, 0.024)),
+    darkWoodMat,
+  );
+  lpBacking.position.z = -0.012;
+
+  const lpMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: leftPosterTex,
+      roughness: 0.72,
+      metalness: 0.02,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: leftPosterTex,
+      emissiveIntensity: 0.14,
+    }),
+  );
+  const lpPlane = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(lpW, lpH)), lpMat);
+  lpPlane.position.z = 0.008;
+
+  // 4 brass mounting pins at corners
+  const lpPins: Array<[number, number]> = [
+    [-lpW / 2 + 0.04, lpH / 2 - 0.04],
+    [lpW / 2 - 0.04, lpH / 2 - 0.04],
+    [-lpW / 2 + 0.04, -lpH / 2 + 0.04],
+    [lpW / 2 - 0.04, -lpH / 2 + 0.04],
+  ];
+  for (const [px, py] of lpPins) {
+    const pin = new THREE.Mesh(pinGeo, brassMat);
+    pin.position.set(px, py, 0.014);
+    leftPosterGroup.add(pin);
+  }
+
+  // Overhead brass picture lamp illuminating the big poster
+  const lpLampY = lpH / 2 + lpBorder + 0.09;
+  const lpShade = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.024, 0.034, 0.44, 10)),
+    brassMat,
+  );
+  lpShade.rotation.z = Math.PI / 2;
+  lpShade.position.set(0, lpLampY, 0.15);
+  const lpStrip = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.34, 0.012, 0.02)),
+    lampBulbMat,
+  );
+  lpStrip.position.set(0, lpLampY - 0.02, 0.145);
+  const lpLight = new THREE.PointLight(0xffd7a0, 1.5, 4.2, 1.9);
+  lpLight.position.set(0, lpLampY - 0.12, 0.42);
+
+  leftPosterGroup.add(lpBacking, lpPlane, lpShade, lpStrip, lpLight);
+  g0.add(leftPosterGroup);
+
+  // 7e. Framed Photo in the House Bedroom (north wall above bed, exact 640:480 4:3 ratio)
+  const bedPhotoTex = new THREE.TextureLoader().load('/assets/aistudio/image_5ea104af.png');
+  bedPhotoTex.colorSpace = THREE.SRGBColorSpace;
+  bedPhotoTex.anisotropy = isMobile ? 2 : 4;
+  bedPhotoTex.minFilter = THREE.LinearMipmapLinearFilter;
+  bedPhotoTex.magFilter = THREE.LinearFilter;
+  ownedTextures.push(bedPhotoTex);
+
+  const bedPhotoGroup = new THREE.Group();
+  // North bedroom wall inner face z=-13.82, centered above bed (x=-12.6, h=1.1), facing +Z
+  bedPhotoGroup.position.set(-12.6, 1.98, -13.78);
+
+  const bpW = 1.44;
+  const bpH = bpW * (480 / 640); // 1.44m x 1.08m exact 4:3 native aspect ratio
+  const bpBorder = 0.048;
+
+  const bpBacking = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(bpW + bpBorder * 2, bpH + bpBorder * 2, 0.032)),
+    darkWoodMat,
+  );
+  bpBacking.position.z = -0.016;
+
+  const bpMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: bedPhotoTex,
+      roughness: 0.72,
+      metalness: 0.02,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: bedPhotoTex,
+      emissiveIntensity: 0.14,
+    }),
+  );
+  const bpPlane = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(bpW, bpH)), bpMat);
+  bpPlane.position.z = 0.008;
+
+  const bpLampY = bpH / 2 + bpBorder + 0.09;
+  const bpShade = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.022, 0.032, 0.42, 10)),
+    brassMat,
+  );
+  bpShade.rotation.z = Math.PI / 2;
+  bpShade.position.set(0, bpLampY, 0.14);
+  const bpStrip = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.32, 0.012, 0.02)),
+    lampBulbMat,
+  );
+  bpStrip.position.set(0, bpLampY - 0.02, 0.135);
+  const bpLight = new THREE.PointLight(0xffd7a0, 1.4, 4.0, 1.9);
+  bpLight.position.set(0, bpLampY - 0.12, 0.38);
+
+  bedPhotoGroup.add(bpBacking, bpPlane, bpShade, bpStrip, bpLight);
+  g0.add(bedPhotoGroup);
+
+  // 7f. Framed Portrait in the House Dining Room (north wall, exact 960:1280 3:4 ratio)
+  const diningPhotoTex = new THREE.TextureLoader().load('/assets/aistudio/image_8de69f32.png');
+  diningPhotoTex.colorSpace = THREE.SRGBColorSpace;
+  diningPhotoTex.anisotropy = isMobile ? 2 : 4;
+  diningPhotoTex.minFilter = THREE.LinearMipmapLinearFilter;
+  diningPhotoTex.magFilter = THREE.LinearFilter;
+  ownedTextures.push(diningPhotoTex);
+
+  const diningPhotoGroup = new THREE.Group();
+  // North dining wall inner face z=-13.82, clear of cabinet (x=9.9..12.1) and sconce (x=10.6)
+  diningPhotoGroup.position.set(8.2, 1.72, -13.78);
+
+  const dpW = 1.05;
+  const dpH = dpW * (1280 / 960); // 1.05m x 1.40m exact 3:4 native ratio
+  const dpBorder = 0.044;
+
+  const dpBacking = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(dpW + dpBorder * 2, dpH + dpBorder * 2, 0.032)),
+    darkWoodMat,
+  );
+  dpBacking.position.z = -0.016;
+
+  const dpMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: diningPhotoTex,
+      roughness: 0.72,
+      metalness: 0.02,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: diningPhotoTex,
+      emissiveIntensity: 0.14,
+    }),
+  );
+  const dpPlane = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(dpW, dpH)), dpMat);
+  dpPlane.position.z = 0.008;
+
+  const dpLampY = dpH / 2 + dpBorder + 0.09;
+  const dpShade = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.022, 0.032, 0.4, 10)),
+    brassMat,
+  );
+  dpShade.rotation.z = Math.PI / 2;
+  dpShade.position.set(0, dpLampY, 0.14);
+  const dpStrip = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.3, 0.012, 0.02)),
+    lampBulbMat,
+  );
+  dpStrip.position.set(0, dpLampY - 0.02, 0.135);
+  const dpLight = new THREE.PointLight(0xffd7a0, 1.4, 4.0, 1.9);
+  dpLight.position.set(0, dpLampY - 0.12, 0.38);
+
+  diningPhotoGroup.add(dpBacking, dpPlane, dpShade, dpStrip, dpLight);
+  g0.add(diningPhotoGroup);
 
   // 8. Dim Flickering Wall Sconces
   const sconces: SconceRig[] = [];
@@ -1419,6 +2064,8 @@ export function buildAbandonedHouse(
     floorGroups,
     doors,
     wardrobes,
+    drawers,
+    exitDoorRig,
     sconces,
     dustPoints,
     dispose() {

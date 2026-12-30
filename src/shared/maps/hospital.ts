@@ -154,6 +154,7 @@ export const hospitalMap: MapDefinition = {
   ],
   pictures: [
     { id: 'hpic-1', imageUrl: '/images/friend.jpg', x: 5.28, y: 1.8, z: 8.5, width: 1.2, height: 0.95, rotY: -Math.PI / 2 },
+    { id: 'hpic-2-poster', imageUrl: '/assets/aistudio/WhatsApp_Image_2026-12-30_at_1.30.52_PM_5e81078a.jpeg', x: 5.28, y: 1.68, z: 7.0, width: 1.06, height: 1.92, rotY: -Math.PI / 2 },
   ],
   exitDoor: { x: 0, z: D, width: 2.2, height: 2.6 },
   spawnPoints: [

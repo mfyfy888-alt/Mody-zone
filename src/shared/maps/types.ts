@@ -2,6 +2,7 @@ import type {
   AABB,
   DoorDef,
   DoorHeader,
+  DrawerDef,
   FurnitureDef,
   RoomDef,
   SconceDef,
@@ -41,6 +42,7 @@ export interface NoteDef {
   titleAr: string;
   bodyAr: string;
   isClue?: boolean;
+  drawerId?: string;
 }
 
 export interface KeySpawnDef {
@@ -49,6 +51,7 @@ export interface KeySpawnDef {
   y: number;
   z: number;
   labelAr: string;
+  drawerId?: string;
 }
 
 export interface GeneratorDef {
@@ -61,7 +64,9 @@ export interface GeneratorDef {
 export interface ToolPickupDef {
   id: string;
   x: number;
+  y?: number;
   z: number;
+  rotY?: number;
 }
 
 export interface FramePictureDef {
@@ -103,6 +108,7 @@ export interface MapDefinition {
   doors: DoorDef[];
   doorHeaders: DoorHeader[];
   wardrobes: WardrobeDef[];
+  drawers?: DrawerDef[];
   furniture: FurnitureDef[];
   sconces: SconceDef[];
   mirrors: MirrorDef[];

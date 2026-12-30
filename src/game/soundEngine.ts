@@ -1549,6 +1549,141 @@ class SoundEngine {
 
     window.setTimeout(dest.cleanup, 1400);
   }
+
+  /** Metallic brass keychain jingle + hollow lock thud for 'البوّاب' */
+  playDoorkeeperWarning(
+    x: number,
+    y: number,
+    z: number,
+    action: 'spot' | 'door' | 'wardrobe' | 'warn' = 'spot',
+  ): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 2.4, 28);
+    if (!dest) return;
+
+    // 1. Staggered metallic key ring jingle (high inharmonic brass tones)
+    const freqs =
+      action === 'door' || action === 'wardrobe'
+        ? [2680, 3420, 4180, 2940, 3810]
+        : [2480, 3360, 4050, 2860, 4520, 3190];
+    const spacing = action === 'door' || action === 'wardrobe' ? 0.055 : 0.042;
+    freqs.forEach((f, i) => {
+      const t = now + i * spacing;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, t);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.94, t + 0.16);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.095, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
+      osc.connect(g);
+      g.connect(dest.input);
+      osc.start(t);
+      osc.stop(t + 0.21);
+    });
+
+    // 2. Hollow low lock turn / wood knock accent
+    const thud = ctx.createOscillator();
+    thud.type = 'sine';
+    const thudT = action === 'door' || action === 'wardrobe' ? now + 0.22 : now + 0.06;
+    thud.frequency.setValueAtTime(action === 'wardrobe' ? 148 : 112, thudT);
+    thud.frequency.exponentialRampToValueAtTime(48, thudT + 0.22);
+    const tg = ctx.createGain();
+    tg.gain.setValueAtTime(0.001, thudT);
+    tg.gain.linearRampToValueAtTime(action === 'spot' ? 0.28 : 0.22, thudT + 0.015);
+    tg.gain.exponentialRampToValueAtTime(0.001, thudT + 0.26);
+    thud.connect(tg);
+    tg.connect(dest.input);
+    thud.start(thudT);
+    thud.stop(thudT + 0.28);
+
+    window.setTimeout(dest.cleanup, 780);
+  }
+
+  /** Slow deliberate boot step + faint key clink as 'البوّاب' walks */
+  playDoorkeeperStep(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 1.8, 19);
+    if (!dest) return;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(92, now);
+    osc.frequency.exponentialRampToValueAtTime(44, now + 0.09);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.14, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 0.12);
+
+    // Subtle key ring clink on every stride
+    const clink = ctx.createOscillator();
+    clink.type = 'triangle';
+    clink.frequency.setValueAtTime(3250 + Math.random() * 550, now + 0.02);
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.001, now + 0.02);
+    cg.gain.linearRampToValueAtTime(0.032, now + 0.028);
+    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    clink.connect(cg);
+    cg.connect(dest.input);
+    clink.start(now + 0.02);
+    clink.stop(now + 0.11);
+
+    window.setTimeout(dest.cleanup, 360);
+  }
+
+  /** Soft inhale crackle + calm exhale puff for the lit cigarette */
+  playCigarettePuff(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted || !this.noiseBuffer) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(false, 0, 0, 0, 1, 10);
+    if (!dest) return;
+
+    // Gentle inhale hiss
+    const inhale = ctx.createBufferSource();
+    inhale.buffer = this.noiseBuffer;
+    const inFilter = ctx.createBiquadFilter();
+    inFilter.type = 'bandpass';
+    inFilter.frequency.setValueAtTime(1650, now);
+    inFilter.Q.value = 1.4;
+    const inGain = ctx.createGain();
+    inGain.gain.setValueAtTime(0.001, now);
+    inGain.gain.linearRampToValueAtTime(0.11, now + 0.09);
+    inGain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    inhale.connect(inFilter);
+    inFilter.connect(inGain);
+    inGain.connect(dest.input);
+    inhale.start(now);
+    inhale.stop(now + 0.36);
+
+    // Slow calm exhale whoosh
+    const exhale = ctx.createBufferSource();
+    exhale.buffer = this.noiseBuffer;
+    const exFilter = ctx.createBiquadFilter();
+    exFilter.type = 'lowpass';
+    exFilter.frequency.setValueAtTime(820, now + 0.36);
+    exFilter.frequency.exponentialRampToValueAtTime(280, now + 1.05);
+    const exGain = ctx.createGain();
+    exGain.gain.setValueAtTime(0.001, now + 0.34);
+    exGain.gain.linearRampToValueAtTime(0.14, now + 0.48);
+    exGain.gain.exponentialRampToValueAtTime(0.001, now + 1.12);
+    exhale.connect(exFilter);
+    exFilter.connect(exGain);
+    exGain.connect(dest.input);
+    exhale.start(now + 0.34);
+    exhale.stop(now + 1.15);
+
+    window.setTimeout(dest.cleanup, 1300);
+  }
 }
 
 export const soundEngine = new SoundEngine();

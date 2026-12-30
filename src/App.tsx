@@ -51,6 +51,18 @@ import {
   getForestStageSummaryAr,
   type ForestMissionState,
 } from './shared/forestMission';
+import {
+  HOUSE_ESCAPE_LOCK_META,
+  HOUSE_ESCAPE_LOCK_ORDER,
+  getHouseEscapeMissingLabels,
+  getHouseEscapeUnlockedCount,
+  hasHouseEscapeItem,
+  isHouseEscapeComplete,
+  isHouseEscapeLockDone,
+  type HouseEscapeItemId,
+  type HouseEscapeLockId,
+  type HouseEscapeState,
+} from './shared/houseEscape';
 import { CEMETERY_GATE_ID, CEMETERY_GRAVES } from './shared/maps/forest';
 import {
   MODE_SELECTION_OPTIONS,
@@ -82,6 +94,7 @@ const DEFAULT_HUD: HudTelemetry = {
   pointerLocked: false,
   prompt: null,
   fps: 60,
+  cigarettePuffs: 0,
 };
 
 const noop = () => {};
@@ -146,6 +159,10 @@ export default function App() {
   const [portraitPickOrder, setPortraitPickOrder] = useState<number[]>([]);
   const [safeModalOpen, setSafeModalOpen] = useState(false);
   const [safeCodeInput, setSafeCodeInput] = useState('');
+  const [houseEscape, setHouseEscape] = useState<Omit<HouseEscapeState, 'keypadCode'> | null>(null);
+  const [exitDoorModalOpen, setExitDoorModalOpen] = useState(false);
+  const [exitKeypadInput, setExitKeypadInput] = useState('');
+  const [exitCodeNote, setExitCodeNote] = useState<{ code: string; titleAr: string } | null>(null);
   const [seekerId, setSeekerId] = useState<string | null>(null);
   const [hideSeekPhase, setHideSeekPhase] = useState<'hiding' | 'seeking' | null>(null);
   const [endSummary, setEndSummary] = useState<EndRoundSummary | null>(null);
@@ -174,7 +191,7 @@ export default function App() {
   const rejoiningRef = useRef(false);
   const songAudioRef = useRef<HTMLAudioElement | null>(null);
   const songMutedRef = useRef(false);
-  const pendingSongRef = useRef<{ startedAt: number; url: string } | null>(null);
+  const pendingSongRef = useRef<{ startedAt: number; url: string; durationMs?: number } | null>(null);
 
   const socketRef = useRef<GameSocket | null>(null);
   const voiceRef = useRef<VoiceChatManager | null>(null);
@@ -187,12 +204,14 @@ export default function App() {
     extraMonstersEnabled: true,
     monster: null,
     extraMonster: null,
+    extraMonsters: [],
     monsterScareUntil: 0,
     blackout: false,
     blindVisionPreview: false,
     selfId: null,
     players: [],
     doors: {},
+    drawers: {},
     wardrobesOccupied: {},
     brokenProps: [],
     bananas: [],
@@ -202,6 +221,7 @@ export default function App() {
     puzzles: [],
     gate: null,
     forestMission: null,
+    houseEscape: null,
     exitUnlocked: false,
     seekerId: null,
     latestServerSelf: null,
@@ -224,6 +244,8 @@ export default function App() {
     triggerToolUse: noop,
     triggerBanana: noop,
     triggerEmote: noop,
+    triggerCigarettePuff: noop,
+    triggerCigaretteDrop: noop,
     requestLock: noop,
   });
 
@@ -234,7 +256,7 @@ export default function App() {
     setIsTouchDevice(coarse);
     if (coarse) setShowMobileControls(true);
 
-    const playSyncedSong = (startedAt: number, url: string) => {
+    const playSyncedSong = (startedAt: number, url: string, durationMs = 20_500) => {
       const audio = songAudioRef.current;
       if (!audio) return;
       const estServerNow =
@@ -242,7 +264,8 @@ export default function App() {
           ? performance.now() + syncRef.current.serverTimeOffset
           : Date.now();
       const offsetSec = Math.max(0, (estServerNow - startedAt) / 1000);
-      if (offsetSec >= 19.6) {
+      const maxSec = Math.max(1, durationMs / 1000 - 0.6);
+      if (offsetSec >= maxSec) {
         pendingSongRef.current = null;
         setSongPlaying(false);
         return;
@@ -267,7 +290,7 @@ export default function App() {
             setSongPlaying(true);
           }).catch(() => {
             // Autoplay blocked until next user gesture; keep pending so next tap plays synced
-            pendingSongRef.current = { startedAt, url };
+            pendingSongRef.current = { startedAt, url, durationMs };
           });
         }
       };
@@ -284,7 +307,7 @@ export default function App() {
       voiceRef.current?.unlockPlayback();
       const pending = pendingSongRef.current;
       if (pending) {
-        playSyncedSong(pending.startedAt, pending.url);
+        playSyncedSong(pending.startedAt, pending.url, pending.durationMs);
       }
       window.removeEventListener('pointerdown', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
@@ -366,6 +389,8 @@ export default function App() {
     const safeActiveMode: GameModeId = snapshot.activeMode ?? 'classic';
     const safePlayers = Array.isArray(snapshot.players) ? snapshot.players : [];
     const safeDoors = snapshot.doors && typeof snapshot.doors === 'object' ? { ...snapshot.doors } : {};
+    const safeDrawers =
+      snapshot.drawers && typeof snapshot.drawers === 'object' ? { ...snapshot.drawers } : {};
     const safeWardrobes =
       snapshot.wardrobesOccupied && typeof snapshot.wardrobesOccupied === 'object'
         ? { ...snapshot.wardrobesOccupied }
@@ -378,11 +403,17 @@ export default function App() {
     const safePuzzles = Array.isArray(snapshot.puzzles) ? [...snapshot.puzzles] : [];
     const safeGate = snapshot.gate ?? null;
     const safeForestMission = snapshot.forestMission ?? null;
+    const safeHouseEscape = snapshot.houseEscape ?? null;
     const safeToolsEnabled = snapshot.toolsEnabled ?? true;
     const safeMonsterEnabled = snapshot.monsterEnabled ?? true;
     const safeExtraMonstersEnabled = snapshot.extraMonstersEnabled ?? true;
     const safeMonster = snapshot.monster ?? null;
     const safeExtraMonster = snapshot.extraMonster ?? null;
+    const safeExtraMonsters = Array.isArray(snapshot.extraMonsters)
+      ? snapshot.extraMonsters
+      : safeExtraMonster
+        ? [safeExtraMonster]
+        : [];
     const safeBlackout = Boolean(snapshot.blackout);
     const safeExitUnlocked = Boolean(snapshot.exitUnlocked);
     const safeSeekerId = snapshot.seekerId ?? null;
@@ -397,10 +428,12 @@ export default function App() {
     syncRef.current.extraMonstersEnabled = safeExtraMonstersEnabled;
     syncRef.current.monster = safeMonster;
     syncRef.current.extraMonster = safeExtraMonster;
+    syncRef.current.extraMonsters = safeExtraMonsters;
     syncRef.current.monsterScareUntil = 0;
     syncRef.current.blackout = safeBlackout;
     syncRef.current.players = safePlayers;
     syncRef.current.doors = safeDoors;
+    syncRef.current.drawers = safeDrawers;
     syncRef.current.wardrobesOccupied = safeWardrobes;
     syncRef.current.brokenProps = safeBrokenProps;
     syncRef.current.bananas = safeBananas;
@@ -410,6 +443,7 @@ export default function App() {
     syncRef.current.puzzles = safePuzzles;
     syncRef.current.gate = safeGate;
     syncRef.current.forestMission = safeForestMission;
+    syncRef.current.houseEscape = safeHouseEscape;
     syncRef.current.exitUnlocked = safeExitUnlocked;
     syncRef.current.seekerId = safeSeekerId;
     syncRef.current.snapshotBuffer = [];
@@ -439,6 +473,7 @@ export default function App() {
     setPuzzles(safePuzzles);
     setGate(safeGate);
     setForestMission(safeForestMission);
+    setHouseEscape(safeHouseEscape);
     setSeekerId(safeSeekerId);
     setHideSeekPhase(safeHideSeekPhase);
     setEndSummary(safeEndSummary);
@@ -452,6 +487,9 @@ export default function App() {
     if (safePhase !== 'exploring') {
       setOpenNote(null);
       setOpenPuzzleId(null);
+      setExitDoorModalOpen(false);
+      setExitCodeNote(null);
+      setExitKeypadInput('');
       setEmoteTrayOpen(false);
     }
     setRoomCode(snapshot.code ?? '');
@@ -554,8 +592,24 @@ export default function App() {
           break;
 
         case 'extraMonster:warning':
-          soundEngine.playBehindYouWarning(msg.x, msg.y + 1.2, msg.z);
-          setToastMsg(`${msg.nameAr} وراك! بص عليه أو اجري!`);
+          if (msg.kind === 'doorkeeper') {
+            soundEngine.playDoorkeeperWarning(
+              msg.x,
+              msg.y + 1.2,
+              msg.z,
+              msg.action ?? 'spot',
+            );
+            setToastMsg(
+              msg.action === 'door'
+                ? 'صوت مفاتيح... البوّاب بيفتح باب!'
+                : msg.action === 'wardrobe'
+                  ? 'صوت مفاتيح... البوّاب بيفتح دولاب!'
+                  : 'البوّاب شافك! اجري أو استخبى من غير صوت!',
+            );
+          } else {
+            soundEngine.playBehindYouWarning(msg.x, msg.y + 1.2, msg.z);
+            setToastMsg(`${msg.nameAr} وراك! بص عليه أو اجري!`);
+          }
           if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
           toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2400);
           break;
@@ -610,13 +664,15 @@ export default function App() {
         case 'round:song': {
           const audio = songAudioRef.current;
           if (!audio) break;
+          const durationMs = msg.durationMs ?? 20_500;
+          const maxSec = Math.max(1, durationMs / 1000 - 0.6);
           const estServerNow =
             syncRef.current.serverTimeOffset !== 0
               ? performance.now() + syncRef.current.serverTimeOffset
               : Date.now();
           const offsetSec = Math.max(0, (estServerNow - msg.startedAt) / 1000);
-          if (offsetSec >= 19.6) break;
-          pendingSongRef.current = { startedAt: msg.startedAt, url: msg.url };
+          if (offsetSec >= maxSec) break;
+          pendingSongRef.current = { startedAt: msg.startedAt, url: msg.url, durationMs };
           if (!audio.src.endsWith(msg.url)) {
             audio.src = msg.url;
           }
@@ -640,7 +696,7 @@ export default function App() {
               });
             }
           };
-          if (audio.readyState >= 1) {
+          if (audio.readyState >= 1 && audio.src.endsWith(msg.url)) {
             startPlay();
           } else {
             audio.addEventListener('loadedmetadata', startPlay, { once: true });
@@ -684,6 +740,9 @@ export default function App() {
           if (msg.extraMonster !== undefined) {
             syncRef.current.extraMonster = msg.extraMonster;
           }
+          if (msg.extraMonsters !== undefined) {
+            syncRef.current.extraMonsters = msg.extraMonsters;
+          }
 
           // Update authoritative self snapshot for reconciliation
           const myId = syncRef.current.selfId;
@@ -716,6 +775,48 @@ export default function App() {
               soundEngine.playDoor(door.x, 1.2, door.z, msg.open);
             }
           }
+          break;
+        }
+
+        case 'drawer:updated': {
+          if (!syncRef.current.drawers) syncRef.current.drawers = {};
+          syncRef.current.drawers[msg.drawerId] = msg.open;
+          const dr = getMapDefinition(syncRef.current.mapId).drawers?.find((d) => d.id === msg.drawerId);
+          if (dr) {
+            soundEngine.playDoor(dr.x, dr.y, dr.z, msg.open);
+          }
+          break;
+        }
+
+        case 'houseEscape:updated': {
+          syncRef.current.houseEscape = msg.state;
+          setHouseEscape(msg.state);
+          if (msg.unlockedLockId) {
+            const ex = getMapDefinition(syncRef.current.mapId).exitDoor;
+            if (msg.unlockedLockId === 'planks') {
+              soundEngine.playDrop(ex.x, 1.4, ex.z - 0.3, 'wood');
+            } else if (msg.unlockedLockId === 'chain' || msg.unlockedLockId === 'red_lock') {
+              soundEngine.playDoorSlam(ex.x, 1.2, ex.z - 0.3);
+            } else if (msg.unlockedLockId === 'keypad') {
+              soundEngine.playSafeUnlock(ex.x, 1.4, ex.z - 0.3);
+            } else if (msg.unlockedLockId === 'alarm') {
+              soundEngine.playPuzzleSolve();
+            }
+            if (isHouseEscapeComplete(msg.state)) {
+              setExitKeypadInput('');
+            }
+          } else {
+            soundEngine.playKeyPickup();
+          }
+          if (msg.bannerAr) {
+            showToast(msg.bannerAr, 3800);
+          }
+          break;
+        }
+
+        case 'houseEscape:codeNote': {
+          if (document.pointerLockElement) document.exitPointerLock?.();
+          setExitCodeNote({ code: msg.code, titleAr: msg.titleAr });
           break;
         }
 
@@ -919,6 +1020,10 @@ export default function App() {
             syncRef.current.players = [...syncRef.current.players, msg.player];
             setPlayers(syncRef.current.players);
             voiceRef.current?.syncPeers(syncRef.current.players);
+            voiceRef.current?.updateProximity(
+              syncRef.current.players,
+              syncRef.current.phase === 'lobby',
+            );
           }
           break;
         }
@@ -1231,12 +1336,14 @@ export default function App() {
       extraMonstersEnabled: true,
       monster: null,
       extraMonster: null,
+      extraMonsters: [],
       monsterScareUntil: 0,
       blackout: false,
       blindVisionPreview: false,
       selfId: null,
       players: [],
       doors: {},
+      drawers: {},
       wardrobesOccupied: {},
       brokenProps: [],
       bananas: [],
@@ -1246,6 +1353,7 @@ export default function App() {
       puzzles: [],
       gate: null,
       forestMission: null,
+      houseEscape: null,
       exitUnlocked: false,
       seekerId: null,
       latestServerSelf: null,
@@ -1267,6 +1375,10 @@ export default function App() {
     setPuzzles([]);
     setGate(null);
     setForestMission(null);
+    setHouseEscape(null);
+    setExitDoorModalOpen(false);
+    setExitCodeNote(null);
+    setExitKeypadInput('');
     setForestBanner(null);
     setGraveNoteModalOpen(false);
     setPortraitsModalOpen(false);
@@ -1324,6 +1436,10 @@ export default function App() {
 
   const handleInteractDoor = useCallback((doorId: string) => {
     socketRef.current?.send({ type: 'door:toggle', doorId });
+  }, []);
+
+  const handleInteractDrawer = useCallback((drawerId: string) => {
+    socketRef.current?.send({ type: 'drawer:toggle', drawerId });
   }, []);
 
   const handleInteractWardrobe = useCallback((wardrobeId: string) => {
@@ -1400,6 +1516,23 @@ export default function App() {
     setSafeModalOpen(true);
   }, []);
 
+  const handleHouseEscapePickup = useCallback((itemId: HouseEscapeItemId) => {
+    socketRef.current?.send({ type: 'houseEscape:pickup', itemId });
+  }, []);
+
+  const handleHouseEscapeReadCodeNote = useCallback(() => {
+    socketRef.current?.send({ type: 'houseEscape:readCodeNote' });
+  }, []);
+
+  const handleHouseEscapeOpenDoor = useCallback(() => {
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    setExitDoorModalOpen(true);
+  }, []);
+
+  const handleHouseEscapeUnlockLock = useCallback((lockId: HouseEscapeLockId, code?: string) => {
+    socketRef.current?.send({ type: 'houseEscape:unlockLock', lockId, code });
+  }, []);
+
   const handleEscapeExit = useCallback(() => {
     socketRef.current?.send({ type: 'exit:escape' });
   }, []);
@@ -1454,7 +1587,12 @@ export default function App() {
               ? performance.now() + syncRef.current.serverTimeOffset
               : Date.now();
           const offsetSec = Math.max(0, (estServerNow - pending.startedAt) / 1000);
-          if (offsetSec < 19.6) {
+          const maxSec = Math.max(1, (pending.durationMs ?? 20_500) / 1000 - 0.6);
+          if (offsetSec < maxSec) {
+            if (!audio.src.endsWith(pending.url)) {
+              audio.src = pending.url;
+              audio.load();
+            }
             audio.volume = 0.24;
             audio.muted = songMutedRef.current;
             try {
@@ -1493,6 +1631,7 @@ export default function App() {
         onSendInput={handleSendInput}
         onToggleFlashlight={handleToggleFlashlight}
         onInteractDoor={handleInteractDoor}
+        onInteractDrawer={handleInteractDrawer}
         onInteractWardrobe={handleInteractWardrobe}
         onInteractProp={handleInteractProp}
         onReadNote={handleReadNote}
@@ -1509,7 +1648,11 @@ export default function App() {
         onForestLightCandle={handleForestLightCandle}
         onForestOpenPortraits={handleForestOpenPortraits}
         onForestOpenSafe={handleForestOpenSafe}
+        onHouseEscapePickup={handleHouseEscapePickup}
+        onHouseEscapeReadCodeNote={handleHouseEscapeReadCodeNote}
+        onHouseEscapeOpenDoor={handleHouseEscapeOpenDoor}
         onEscapeExit={handleEscapeExit}
+        onNotice={(text) => showToast(text, 2800)}
         onTagPlayer={handleTagPlayer}
         onBananaSlip={handleBananaSlip}
         onThrowBanana={handleThrowBanana}
@@ -1720,10 +1863,59 @@ export default function App() {
               </button>
             </div>
 
+            {/* Prominent Lobby Voice Chat Bar (always visible without scrolling on mobile & desktop) */}
+            <div className="mb-4 border border-stone-800/80 bg-[#121216]/90 p-2.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleMic}
+                  className={`touch-btn relative flex flex-1 items-center justify-center gap-2 overflow-hidden border py-2.5 text-xs font-semibold transition-colors ${
+                    micOn
+                      ? 'border-sky-400/75 bg-sky-950/80 text-sky-100'
+                      : 'border-stone-600/90 bg-[#18181f] text-stone-100 hover:border-sky-400/70'
+                  }`}
+                >
+                  {micOn && (
+                    <span
+                      className="pointer-events-none absolute inset-y-0 right-0 bg-sky-400/25 transition-transform duration-75"
+                      style={{
+                        width: '100%',
+                        transformOrigin: 'right center',
+                        transform: `scaleX(${micLevel})`,
+                      }}
+                    />
+                  )}
+                  {micOn ? <Mic className="relative h-4 w-4 text-sky-300" /> : <MicOff className="relative h-4 w-4 text-stone-300" />}
+                  <span className="relative whitespace-nowrap">
+                    {micOn ? 'المايك شغال' : 'افتح المايك'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleDeafen}
+                  className={`touch-btn flex flex-1 items-center justify-center gap-2 border py-2.5 text-xs font-semibold transition-colors ${
+                    deafened
+                      ? 'border-red-500/70 bg-red-950/75 text-red-100'
+                      : 'border-stone-600/90 bg-[#18181f] text-stone-100 hover:border-amber-500/60'
+                  }`}
+                >
+                  {deafened ? <HeadphoneOff className="h-4 w-4 text-red-300" /> : <Headphones className="h-4 w-4 text-stone-200" />}
+                  <span className="whitespace-nowrap">
+                    {deafened ? 'السماعة مقفولة' : 'السماعة شغالة'}
+                  </span>
+                </button>
+              </div>
+              <p className="mt-1.5 text-center text-[11px] text-stone-400">
+                تكلم مع أصحابك في غرفة الانتظار قبل ما تدخلوا اللعب
+              </p>
+            </div>
+
             <ul className="mb-4 space-y-2">
               {players.map((p) => {
                 const vState = p.id !== selfId ? peerVoiceStates[p.id] : undefined;
                 const pTool = DEFENSE_TOOLS.find((t) => t.id === p.tool) ?? DEFENSE_TOOLS[0];
+                const selfSpeaking = p.id === selfId && micOn && micLevel > 0.08;
                 return (
                   <li
                     key={p.id}
@@ -1743,6 +1935,9 @@ export default function App() {
                       </span>
                       {p.id === selfId && (
                         <span className="text-xs text-stone-500">(أنت)</span>
+                      )}
+                      {selfSpeaking && (
+                        <Mic className="h-3.5 w-3.5 text-sky-400" aria-label="تتحدث الآن" />
                       )}
                     </div>
                     <div className="flex items-center gap-2">
@@ -1845,7 +2040,7 @@ export default function App() {
                             : 'border-stone-700 bg-stone-900 text-stone-400'
                         }`}
                       >
-                        <span>{extraMonstersEnabled ? 'الواقف وراك شغال' : 'الواقف وراك مقفول'}</span>
+                        <span>{extraMonstersEnabled ? 'الوحوش الإضافية شغالة' : 'الوحوش الإضافية مقفولة'}</span>
                       </button>
                       <button
                         type="button"
@@ -1864,7 +2059,7 @@ export default function App() {
                     <>
                       <span>{monsterEnabled ? 'الزحّاف شغال' : 'الزحّاف مقفول'}</span>
                       <span aria-hidden="true">·</span>
-                      <span>{extraMonstersEnabled ? 'الواقف وراك شغال' : 'الواقف وراك مقفول'}</span>
+                      <span>{extraMonstersEnabled ? 'الوحوش الإضافية شغالة' : 'الوحوش الإضافية مقفولة'}</span>
                       <span aria-hidden="true">·</span>
                       <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
                     </>
@@ -1894,49 +2089,6 @@ export default function App() {
               <p className="mt-1.5 text-xs leading-relaxed text-stone-400">
                 {MODE_SELECTION_OPTIONS.find((m) => m.id === modeSelection)?.descAr}
               </p>
-            </div>
-
-            {/* Friends-only voice chat controls in Lobby */}
-            <div className="mb-4 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleToggleMic}
-                className={`touch-btn relative flex flex-1 items-center justify-center gap-2 overflow-hidden border py-2.5 text-xs font-medium transition-colors ${
-                  micOn
-                    ? 'border-sky-400/65 bg-sky-950/75 text-sky-100'
-                    : 'border-stone-700/80 bg-[#141418] text-stone-200 hover:border-sky-500/55'
-                }`}
-              >
-                {micOn && (
-                  <span
-                    className="pointer-events-none absolute inset-y-0 right-0 bg-sky-400/25 transition-transform duration-75"
-                    style={{
-                      width: '100%',
-                      transformOrigin: 'right center',
-                      transform: `scaleX(${micLevel})`,
-                    }}
-                  />
-                )}
-                {micOn ? <Mic className="relative h-4 w-4" /> : <MicOff className="relative h-4 w-4" />}
-                <span className="relative whitespace-nowrap">
-                  {micOn ? 'المايك شغال' : 'المايك مقفول'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleDeafen}
-                className={`touch-btn flex flex-1 items-center justify-center gap-2 border py-2.5 text-xs font-medium transition-colors ${
-                  deafened
-                    ? 'border-red-500/65 bg-red-950/75 text-red-100'
-                    : 'border-stone-700/80 bg-[#141418] text-stone-200 hover:border-amber-500/55'
-                }`}
-              >
-                {deafened ? <HeadphoneOff className="h-4 w-4" /> : <Headphones className="h-4 w-4" />}
-                <span className="whitespace-nowrap">
-                  {deafened ? 'السماعة مقفولة' : 'السماعة شغالة'}
-                </span>
-              </button>
             </div>
 
             <div className="flex items-center gap-3">
@@ -2002,13 +2154,16 @@ export default function App() {
               <span className="hidden text-xs text-amber-200/90 whitespace-nowrap sm:inline">
                 {getModeDefinition(activeMode).nameAr}
               </span>
-              {keysRequired > 0 && (
+              {keysRequired > 0 && (activeMode === 'keys_generators' || activeMode === 'friday_night') && (
                 <span className="flex items-center gap-1 rounded border border-amber-500/45 bg-amber-950/70 px-1.5 py-0.5 text-[11px] font-bold text-amber-200">
                   <KeyRound className="h-3 w-3" />
                   <span className="tabular-nums">{keysCollected}/{keysRequired}</span>
                 </span>
               )}
-              {generatorsRequired > 0 && (
+              {generatorsRequired > 0 &&
+                (activeMode === 'keys_generators' ||
+                  (mapId === 'forest' &&
+                    (forestMission?.stage === 'generators' || forestMission?.stage === 'escape'))) && (
                 <span className="flex items-center gap-1 rounded border border-sky-500/45 bg-sky-950/70 px-1.5 py-0.5 text-[11px] font-bold text-sky-200">
                   <Zap className="h-3 w-3" />
                   <span className="tabular-nums">{generatorsOn}/{generatorsRequired}</span>
@@ -2192,6 +2347,31 @@ export default function App() {
                   <span>{selfToolMeta.emoji}</span>
                   <span className="font-mono-code tabular-nums">{selfPlayer?.toolCharges ?? 0}</span>
                 </button>
+              )}
+
+              {(hud.cigarettePuffs ?? 0) > 0 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => inputBridgeRef.current.triggerCigarettePuff()}
+                    className="touch-btn flex h-10 items-center gap-1.5 border border-orange-500/60 bg-[#1a110b]/90 px-2.5 text-xs font-semibold text-orange-100 hover:bg-orange-950/85 sm:h-9"
+                    title="اشرب نفس (V)"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-orange-400" aria-hidden="true" />
+                    <span className="whitespace-nowrap">اشرب نفس</span>
+                    <span className="font-mono-code text-[11px] tabular-nums text-orange-300">
+                      {hud.cigarettePuffs}/5
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => inputBridgeRef.current.triggerCigaretteDrop()}
+                    className="touch-btn flex h-10 w-8 items-center justify-center border border-stone-700/70 bg-[#0b0c0e]/85 text-xs text-stone-300 hover:border-red-500/60 hover:text-red-200 sm:h-9"
+                    title="ارمي السيجارة (X)"
+                  >
+                    ×
+                  </button>
+                </div>
               )}
 
               {!isTouchDevice && (
@@ -2687,6 +2867,149 @@ export default function App() {
                 <div className="text-[11px] text-stone-400">
                   الكود مكتوب على الحيطة وجاهز لصحابك من الشباك!
                 </div>
+              </div>
+            </div>
+          )}
+
+          {exitCodeNote && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4">
+              <div className="w-full max-w-sm border border-amber-500/70 bg-[#1a140d] p-5 text-center shadow-2xl">
+                <div className="mb-2 text-xs font-bold text-amber-400">{exitCodeNote.titleAr}</div>
+                <div className="mb-3 text-sm text-stone-300">كود لوحة أرقام باب الخروج:</div>
+                <div
+                  className="font-mono-code mb-5 border border-amber-500/50 bg-black/55 py-3 text-3xl font-extrabold tracking-[0.4em] text-amber-200"
+                  dir="ltr"
+                >
+                  {exitCodeNote.code}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExitCodeNote(null)}
+                  className="w-full border border-amber-500/70 bg-amber-900/60 py-2.5 text-sm font-bold text-amber-100 hover:bg-amber-800/70"
+                >
+                  حفظت الكود
+                </button>
+              </div>
+            </div>
+          )}
+
+          {exitDoorModalOpen && houseEscape && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4">
+              <div className="w-full max-w-md border border-stone-600 bg-[#141312] p-5 shadow-2xl">
+                <div className="mb-3 flex items-center justify-between">
+                  <div>
+                    <div className="text-base font-extrabold text-amber-200">
+                      أقفال باب الخروج ({getHouseEscapeUnlockedCount(houseEscape)}/5)
+                    </div>
+                    <div className="text-[11px] text-stone-400">
+                      أي ترتيب ينفع — كل حاجة تتفك هتطلع صوت عالي للوحش!
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setExitDoorModalOpen(false)}
+                    className="p-1 text-stone-400 hover:text-stone-100"
+                    aria-label="إغلاق"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="mb-3 flex flex-col gap-2">
+                  {HOUSE_ESCAPE_LOCK_ORDER.map((lockId) => {
+                    const meta = HOUSE_ESCAPE_LOCK_META[lockId];
+                    const done = isHouseEscapeLockDone(houseEscape, lockId);
+                    const hasTool =
+                      !meta.requiredItemId || hasHouseEscapeItem(houseEscape, meta.requiredItemId);
+                    return (
+                      <div
+                        key={lockId}
+                        className={`flex flex-col gap-2 border px-3 py-2.5 ${
+                          done
+                            ? 'border-emerald-600/60 bg-emerald-950/35'
+                            : 'border-stone-700 bg-black/45'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                                done ? 'bg-emerald-400' : 'bg-red-500'
+                              }`}
+                            />
+                            <span className="text-sm font-bold text-stone-100">{meta.labelAr}</span>
+                          </div>
+                          {done ? (
+                            <span className="text-[11px] font-bold text-emerald-300">تم ✓</span>
+                          ) : lockId !== 'keypad' ? (
+                            <button
+                              type="button"
+                              disabled={!hasTool}
+                              onClick={() => handleHouseEscapeUnlockLock(lockId)}
+                              className={`border px-2.5 py-1 text-xs font-bold ${
+                                hasTool
+                                  ? 'border-amber-500/70 bg-amber-900/60 text-amber-100 hover:bg-amber-800/70'
+                                  : 'cursor-not-allowed border-stone-700 bg-stone-900/60 text-stone-500'
+                              }`}
+                            >
+                              {hasTool ? 'فكّها دلوقتي' : `محتاج ${meta.requiredLabelAr}`}
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {lockId === 'keypad' && !done && (
+                          <div className="flex items-center gap-2" dir="ltr">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={4}
+                              value={exitKeypadInput}
+                              onChange={(e) =>
+                                setExitKeypadInput(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))
+                              }
+                              placeholder="----"
+                              className="font-mono-code w-28 border border-stone-700 bg-[#1a1c22] px-2.5 py-1.5 text-center text-sm tracking-[0.28em] text-amber-200 outline-none focus:border-amber-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleHouseEscapeUnlockLock('keypad', exitKeypadInput);
+                              }}
+                              className="border border-amber-500/70 bg-amber-900/60 px-3 py-1.5 text-xs font-bold text-amber-100 hover:bg-amber-800/70"
+                            >
+                              تأكيد الكود
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {isHouseEscapeComplete(houseEscape) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExitDoorModalOpen(false);
+                      handleEscapeExit();
+                    }}
+                    className="w-full border border-emerald-500/80 bg-emerald-800/80 py-2.5 text-sm font-extrabold text-white hover:bg-emerald-700"
+                  >
+                    اهرب من البيت دلوقتي!
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const missing = getHouseEscapeMissingLabels(houseEscape);
+                      showToast(`الباب لسه مقفول! ناقص: ${missing.join(' · ')}`, 4500);
+                      handleEscapeExit();
+                    }}
+                    className="w-full border border-red-600/60 bg-red-950/50 py-2 text-xs font-bold text-red-200 hover:bg-red-900/60"
+                  >
+                    حاول تفتح الباب (يشوفلك ناقص إيه)
+                  </button>
+                )}
               </div>
             </div>
           )}

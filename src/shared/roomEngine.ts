@@ -1,5 +1,6 @@
 import {
   DOOR_INTERACT_DIST,
+  DRAWER_INTERACT_DIST,
   PLAYER_RADIUS,
   WARDROBE_INTERACT_DIST,
   getWardrobeFrontPosition,
@@ -12,9 +13,21 @@ import {
   getHouseSurfaceY,
 } from './houseFloors.ts';
 import {
-  createBehindYouMonster,
+  HOUSE_ESCAPE_LOCK_META,
+  cloneHouseEscape,
+  createInitialHouseEscape,
+  getHouseEscapeMissingLabels,
+  isHouseEscapeComplete,
+  tryUnlockHouseEscapeLock,
+  type HouseEscapeState,
+} from './houseEscape.ts';
+import {
+  notifyExtraMonstersSound,
+  pickExtraMonstersForMap,
   stepBehindYouMonster,
+  stepDoorkeeperMonster,
   toExtraMonsterSnapshot,
+  toExtraMonsterSnapshots,
   type ExtraMonsterServerState,
 } from './extraMonsters.ts';
 import {
@@ -51,6 +64,9 @@ import {
 import { stepPlayerPhysics } from './movement.ts';
 import {
   PLAYER_COLORS,
+  ROUND_SONG_2_DURATION_MS,
+  ROUND_SONG_2_GAP_AFTER_FIRST_MS,
+  ROUND_SONG_2_URL,
   ROUND_SONG_DELAY_MS,
   ROUND_SONG_DURATION_MS,
   ROUND_SONG_URL,
@@ -181,12 +197,13 @@ export interface SharedRoom {
   monsterEnabled: boolean;
   extraMonstersEnabled: boolean;
   monster: MonsterServerState;
-  behindYou: ExtraMonsterServerState | null;
+  extraMonsters: ExtraMonsterServerState[];
   blackout: boolean;
   nextBlackoutToggleAt: number | null;
   nextKeyRelocateAt: number | null;
   players: Map<string, SharedPlayer>;
   doors: Record<string, boolean>;
+  drawers: Record<string, boolean>;
   wardrobesOccupied: Record<string, string>;
   brokenProps: Set<string>;
   bananas: BananaState[];
@@ -204,6 +221,7 @@ export interface SharedRoom {
   exitUnlocked: boolean;
   gate: CemeteryGateState | null;
   forestMission: ForestMissionState | null;
+  houseEscape: HouseEscapeState | null;
   nextForestKnockAt: number | null;
   nextForestBellAt: number | null;
   roundStartedAt: number;
@@ -214,7 +232,9 @@ export interface SharedRoom {
   lastClipTitleAr: string;
   dirtyTick: boolean;
   songTriggerAt: number | null;
+  song2TriggerAt: number | null;
   songStartedAt: number | null;
+  songDurationMs: number;
 }
 
 export interface RoomTransport {
@@ -268,12 +288,18 @@ function createInitialDoors(map: MapDefinition): Record<string, boolean> {
   return doors;
 }
 
+function createInitialDrawers(map: MapDefinition): Record<string, boolean> {
+  const drawers: Record<string, boolean> = {};
+  for (const d of map.drawers ?? []) drawers[d.id] = false;
+  return drawers;
+}
+
 function createInitialKeys(
   map: MapDefinition,
   mode: GameModeId,
 ): { keys: KeyState[]; required: number } {
   const required =
-    mode === 'keys' || mode === 'friday_night'
+    mode === 'keys_generators' || mode === 'friday_night'
       ? 3
       : Math.min(3, map.keySpawns.length);
   const shuffled = [...map.keySpawns].sort(() => Math.random() - 0.5);
@@ -284,6 +310,7 @@ function createInitialKeys(
     z: k.z,
     labelAr: k.labelAr,
     collected: false,
+    drawerId: k.drawerId,
   }));
   return { keys, required };
 }
@@ -314,7 +341,14 @@ function createInitialGenerators(
 
 function createInitialToolPickups(map: MapDefinition): ToolPickupState[] {
   const shuffled = [...map.toolPickups].sort(() => Math.random() - 0.5);
-  return shuffled.map((t) => ({ id: t.id, x: t.x, z: t.z, available: true }));
+  return shuffled.map((t) => ({
+    id: t.id,
+    x: t.x,
+    y: t.y,
+    z: t.z,
+    rotY: t.rotY,
+    available: true,
+  }));
 }
 
 function createInitialMonster(
@@ -457,12 +491,13 @@ export function createSharedRoom(
     monsterEnabled: true,
     extraMonstersEnabled: true,
     monster: createInitialMonster(map, false),
-    behindYou: null,
+    extraMonsters: [],
     blackout: false,
     nextBlackoutToggleAt: null,
     nextKeyRelocateAt: null,
     players: new Map([[host.id, host]]),
     doors: createInitialDoors(map),
+    drawers: createInitialDrawers(map),
     wardrobesOccupied: {},
     brokenProps: new Set(),
     bananas: [],
@@ -480,6 +515,7 @@ export function createSharedRoom(
     exitUnlocked: true,
     gate: null,
     forestMission: null,
+    houseEscape: createInitialHouseEscape(),
     nextForestKnockAt: null,
     nextForestBellAt: null,
     roundStartedAt: now,
@@ -490,7 +526,9 @@ export function createSharedRoom(
     lastClipTitleAr: '',
     dirtyTick: false,
     songTriggerAt: null,
+    song2TriggerAt: null,
     songStartedAt: null,
+    songDurationMs: ROUND_SONG_DURATION_MS,
   };
 
   return { room, host };
@@ -606,12 +644,14 @@ export function toRoomSnapshot(
     monsterEnabled: room.monsterEnabled,
     extraMonstersEnabled: room.extraMonstersEnabled,
     monster: toMonsterSnapshot(room.monster),
-    extraMonster: toExtraMonsterSnapshot(room.behindYou),
+    extraMonster: toExtraMonsterSnapshot(room.extraMonsters[0] ?? null),
+    extraMonsters: toExtraMonsterSnapshots(room.extraMonsters),
     blackout: room.blackout,
     players: Array.from(room.players.values()).map((p) =>
       toPlayerSnapshot(p, now),
     ),
     doors: { ...room.doors },
+    drawers: { ...room.drawers },
     wardrobesOccupied: { ...room.wardrobesOccupied },
     brokenProps: Array.from(room.brokenProps),
     bananas: room.bananas,
@@ -637,6 +677,14 @@ export function toRoomSnapshot(
     forestMission: room.forestMission
       ? cloneForestMission(room.forestMission)
       : null,
+    houseEscape: room.houseEscape
+      ? (() => {
+          const cloned = cloneHouseEscape(room.houseEscape);
+          const { keypadCode: _secret, ...pub } = cloned;
+          void _secret;
+          return pub;
+        })()
+      : null,
     endSummary: room.endSummary,
   };
 }
@@ -644,7 +692,7 @@ export function toRoomSnapshot(
 export function isSongPlaying(room: SharedRoom, now = Date.now()): boolean {
   return (
     room.songStartedAt !== null &&
-    now - room.songStartedAt < ROUND_SONG_DURATION_MS
+    now - room.songStartedAt < room.songDurationMs
   );
 }
 
@@ -773,16 +821,30 @@ export function endRound(
   transport.broadcast(room, { type: 'room:ended', summary });
 }
 
+function toPublicHouseEscape(
+  state: HouseEscapeState,
+): Omit<HouseEscapeState, 'keypadCode'> {
+  const cloned = cloneHouseEscape(state);
+  const { keypadCode: _secret, ...pub } = cloned;
+  void _secret;
+  return pub;
+}
+
 function checkExitUnlock(
   room: SharedRoom,
   transport: RoomTransport,
 ): boolean {
   const prev = room.exitUnlocked;
-  if (room.activeMode === 'keys' || room.activeMode === 'friday_night') {
-    room.exitUnlocked = room.keysCollected >= room.keysRequired;
-  } else if (room.activeMode === 'generators') {
-    room.exitUnlocked = room.generatorsOn >= room.generatorsRequired;
+  let modeReady = true;
+  if (room.activeMode === 'keys_generators') {
+    modeReady =
+      room.keysCollected >= room.keysRequired &&
+      room.generatorsOn >= room.generatorsRequired;
+  } else if (room.activeMode === 'friday_night') {
+    modeReady = room.keysCollected >= room.keysRequired;
   }
+  const locksReady = !room.houseEscape || isHouseEscapeComplete(room.houseEscape);
+  room.exitUnlocked = modeReady && locksReady;
   if (!prev && room.exitUnlocked) {
     transport.broadcast(room, {
       type: 'room:notice',
@@ -836,8 +898,12 @@ function notifyMonsterSound(
   now = Date.now(),
   y = 0,
 ): void {
+  if (room.phase !== 'exploring') return;
+  if (room.extraMonsters.length > 0) {
+    notifyExtraMonstersSound(room.extraMonsters, getRoomMap(room), x, y, z, priority, now);
+  }
   const m = room.monster;
-  if (room.phase !== 'exploring' || !m.active) return;
+  if (!m.active) return;
   if (m.state === 'catching' || m.state === 'stunned') return;
 
   const floorDiff = room.mapId === 'house' ? Math.abs(getHouseFloorIndex(y) - getHouseFloorIndex(m.y)) : 0;
@@ -1115,6 +1181,7 @@ export function resetRoomForRound(
   const map = getRoomMap(room);
   room.phase = phase;
   room.doors = createInitialDoors(map);
+  room.drawers = createInitialDrawers(map);
   room.wardrobesOccupied = {};
   room.brokenProps.clear();
   room.bananas = [];
@@ -1128,6 +1195,8 @@ export function resetRoomForRound(
   room.hideSeekPhase = null;
   room.hideSeekEndsAt = null;
   room.songStartedAt = null;
+  room.song2TriggerAt = null;
+  room.songDurationMs = ROUND_SONG_DURATION_MS;
 
   const { keys, required: keysReq } = createInitialKeys(map, room.activeMode);
   room.keys = keys;
@@ -1145,17 +1214,18 @@ export function resetRoomForRound(
     map,
     phase === 'exploring' && isMonsterAllowed(room) && map.id !== 'forest',
   );
-  room.behindYou =
-    map.id === 'house' &&
-    phase === 'exploring' &&
-    room.extraMonstersEnabled &&
-    room.activeMode !== 'hide_seek'
-      ? createBehindYouMonster(true)
+  room.extraMonsters =
+    phase === 'exploring'
+      ? pickExtraMonstersForMap(map, room.extraMonstersEnabled, room.activeMode)
+      : [];
+  room.houseEscape =
+    map.id === 'house' && room.activeMode !== 'hide_seek'
+      ? createInitialHouseEscape()
       : null;
   room.exitUnlocked =
     map.id !== 'forest' &&
-    room.activeMode !== 'keys' &&
-    room.activeMode !== 'generators' &&
+    room.houseEscape === null &&
+    room.activeMode !== 'keys_generators' &&
     room.activeMode !== 'friday_night';
   room.nextForestKnockAt = null;
   room.nextForestBellAt = null;
@@ -1187,6 +1257,7 @@ export function resetRoomForRound(
 
   if (phase === 'exploring') {
     room.songTriggerAt = now + ROUND_SONG_DELAY_MS;
+    room.song2TriggerAt = null;
     if (room.activeMode === 'friday_night') {
       room.nextBlackoutToggleAt = now + 22_000;
       room.nextKeyRelocateAt = now + 35_000;
@@ -1203,6 +1274,7 @@ export function resetRoomForRound(
     }
   } else {
     room.songTriggerAt = null;
+    room.song2TriggerAt = null;
     room.nextBlackoutToggleAt = null;
     room.nextKeyRelocateAt = null;
   }
@@ -1483,6 +1555,24 @@ export function handleRoomMessage(
     case 'player:flashlight': {
       player.flashlightOn = Boolean(msg.on);
       room.dirtyTick = true;
+      break;
+    }
+
+    case 'drawer:toggle': {
+      if (player.hidingInWardrobeId) return;
+      const drawer = map.drawers?.find((d) => d.id === msg.drawerId);
+      if (!drawer) return;
+      const drawerY = map.id === 'house' ? getHouseFloorY(drawer.floor ?? 0) : 0;
+      if (Math.abs(player.y - drawerY) > 2.2) return;
+      const dist = Math.hypot(player.x - drawer.x, player.z - drawer.z);
+      if (dist > DRAWER_INTERACT_DIST + 0.9) return;
+      const nextOpen = !room.drawers[drawer.id];
+      room.drawers[drawer.id] = nextOpen;
+      transport.broadcast(room, {
+        type: 'drawer:updated',
+        drawerId: drawer.id,
+        open: nextOpen,
+      });
       break;
     }
 
@@ -2000,6 +2090,7 @@ export function handleRoomMessage(
       if (room.phase !== 'exploring') return;
       const key = room.keys.find((k) => k.id === msg.keyId && !k.collected);
       if (!key) return;
+      if (key.drawerId && !room.drawers[key.drawerId]) return;
       if (Math.abs(player.y - key.y) > 2.4) return;
       if (Math.hypot(player.x - key.x, player.z - key.z) > 3.2) return;
       key.collected = true;
@@ -2202,7 +2293,7 @@ export function handleRoomMessage(
         (t) => t.id === msg.pickupId && t.available,
       );
       if (!pickup) return;
-      if (Math.abs(player.y) > 2.2) return;
+      if (Math.abs(player.y - (pickup.y ?? 0)) > 2.4) return;
       if (Math.hypot(player.x - pickup.x, player.z - pickup.z) > 3.0) return;
       const maxC = TOOL_MAX_CHARGES[player.tool];
       if (player.toolCharges >= maxC) {
@@ -2258,6 +2349,95 @@ export function handleRoomMessage(
       break;
     }
 
+    case 'houseEscape:pickup': {
+      if (room.phase !== 'exploring' || !room.houseEscape) return;
+      const item = room.houseEscape.items.find((it) => it.id === msg.itemId && !it.collected);
+      if (!item) return;
+      if (item.drawerId && !room.drawers[item.drawerId]) return;
+      if (Math.abs(player.y - item.y) > 2.4) return;
+      if (Math.hypot(player.x - item.x, player.z - item.z) > 3.2) return;
+      item.collected = true;
+      item.collectedByName = player.name;
+      transport.broadcast(room, {
+        type: 'houseEscape:updated',
+        state: toPublicHouseEscape(room.houseEscape),
+        bannerAr: `${player.name} لقى ${item.nameAr}!`,
+      });
+      break;
+    }
+
+    case 'houseEscape:readCodeNote': {
+      if (room.phase !== 'exploring' || !room.houseEscape) return;
+      const note = room.houseEscape.codeNote;
+      if (note.drawerId && !room.drawers[note.drawerId]) return;
+      if (Math.abs(player.y - note.y) > 2.4) return;
+      if (Math.hypot(player.x - note.x, player.z - note.z) > 3.2) return;
+      transport.sendToPlayer(player.id, {
+        type: 'houseEscape:codeNote',
+        code: room.houseEscape.keypadCode,
+        titleAr: note.titleAr,
+      });
+      break;
+    }
+
+    case 'houseEscape:unlockLock': {
+      if (room.phase !== 'exploring' || !room.houseEscape) return;
+      if (Math.abs(player.y) > 2.4) return;
+      if (Math.hypot(player.x - map.exitDoor.x, player.z - map.exitDoor.z) > 4.2) return;
+
+      const res = tryUnlockHouseEscapeLock(room.houseEscape, msg.lockId, msg.code);
+      if (!res.ok) {
+        if (res.errorAr) {
+          transport.sendToPlayer(player.id, {
+            type: 'room:notice',
+            text: res.errorAr,
+          });
+          if (msg.lockId === 'keypad') {
+            emitSoundWave(
+              room,
+              transport,
+              'door',
+              map.exitDoor.x,
+              1.4,
+              map.exitDoor.z - 0.5,
+              0.9,
+              player.id,
+              true,
+            );
+            notifyMonsterSound(room, transport, map.exitDoor.x, map.exitDoor.z - 0.5, 0.72, now, 0);
+          }
+        }
+        return;
+      }
+
+      // Loud metallic/wood drop sound that the blind Crawler hears immediately!
+      emitSoundWave(
+        room,
+        transport,
+        'door',
+        map.exitDoor.x,
+        1.4,
+        map.exitDoor.z - 0.5,
+        1.0,
+        player.id,
+        true,
+      );
+      notifyMonsterSound(room, transport, map.exitDoor.x, map.exitDoor.z - 0.5, 1.0, now, 0);
+
+      checkExitUnlock(room, transport);
+      const meta = HOUSE_ESCAPE_LOCK_META[msg.lockId];
+      const bannerAr = res.unlockedAll
+        ? `${meta.doneAr} الخمس أقفال اتفتحوا — اهربوا من الباب!`
+        : `${player.name}: ${meta.doneAr}`;
+      transport.broadcast(room, {
+        type: 'houseEscape:updated',
+        state: toPublicHouseEscape(room.houseEscape),
+        unlockedLockId: msg.lockId,
+        bannerAr,
+      });
+      break;
+    }
+
     case 'exit:escape': {
       if (room.phase !== 'exploring') return;
       if (room.forestMission && room.forestMission.stage !== 'escape') {
@@ -2268,12 +2448,22 @@ export function handleRoomMessage(
         return;
       }
       if (!room.exitUnlocked) {
+        const parts: string[] = [];
+        if (room.houseEscape && !isHouseEscapeComplete(room.houseEscape)) {
+          parts.push(...getHouseEscapeMissingLabels(room.houseEscape));
+        }
+        if ((room.activeMode === 'keys_generators' || room.activeMode === 'friday_night') && room.keysCollected < room.keysRequired) {
+          parts.push(`مفاتيح الجولة (${room.keysCollected}/${room.keysRequired})`);
+        }
+        if (room.activeMode === 'keys_generators' && room.generatorsOn < room.generatorsRequired) {
+          parts.push(`المولدات (${room.generatorsOn}/${room.generatorsRequired})`);
+        }
         transport.sendToPlayer(player.id, {
           type: 'room:notice',
           text:
-            room.activeMode === 'generators'
-              ? `شغّل المولدات الأول (${room.generatorsOn}/${room.generatorsRequired})`
-              : `اجمع المفاتيح أو حل الألغاز الأول (${room.keysCollected}/${room.keysRequired})`,
+            parts.length > 0
+              ? `الباب لسه مقفول! ناقص: ${parts.join(' · ')}`
+              : 'باب الخروج لسه مقفول!',
         });
         return;
       }
@@ -2301,7 +2491,7 @@ export function stepRoomTick(
 ): void {
   if (room.players.size === 0) return;
 
-  // Synchronized mid-round song
+  // Synchronized mid-round songs (song 2 fires 1 minute after song 1 finishes)
   if (
     room.phase === 'exploring' &&
     room.songTriggerAt !== null &&
@@ -2309,10 +2499,27 @@ export function stepRoomTick(
   ) {
     room.songTriggerAt = null;
     room.songStartedAt = now;
+    room.songDurationMs = ROUND_SONG_DURATION_MS;
+    room.song2TriggerAt = now + ROUND_SONG_DURATION_MS + ROUND_SONG_2_GAP_AFTER_FIRST_MS;
     transport.broadcast(room, {
       type: 'round:song',
       startedAt: now,
       url: ROUND_SONG_URL,
+      durationMs: ROUND_SONG_DURATION_MS,
+    });
+  } else if (
+    room.phase === 'exploring' &&
+    room.song2TriggerAt !== null &&
+    now >= room.song2TriggerAt
+  ) {
+    room.song2TriggerAt = null;
+    room.songStartedAt = now;
+    room.songDurationMs = ROUND_SONG_2_DURATION_MS;
+    transport.broadcast(room, {
+      type: 'round:song',
+      startedAt: now,
+      url: ROUND_SONG_2_URL,
+      durationMs: ROUND_SONG_2_DURATION_MS,
     });
   }
 
@@ -2348,6 +2555,7 @@ export function stepRoomTick(
           k.y = np.y;
           k.z = np.z;
           k.labelAr = np.labelAr;
+          k.drawerId = np.drawerId;
           movedAny = true;
         }
       }
@@ -2427,42 +2635,105 @@ export function stepRoomTick(
   const monsterMoved = stepMonsterAI(room, map, dt, transport, now);
   if (monsterMoved) anyChanged = true;
 
-  if (room.phase === 'exploring' && room.behindYou && room.behindYou.active) {
-    const res = stepBehindYouMonster(
-      room.behindYou,
-      map,
-      Array.from(room.players.values()),
-      room.doors,
-      dt,
-      now,
-    );
-    if (res.changed) anyChanged = true;
-    if (res.warned) {
-      transport.broadcast(room, {
-        type: 'extraMonster:warning',
-        x: room.behindYou.x,
-        y: room.behindYou.y,
-        z: room.behindYou.z,
-        nameAr: room.behindYou.nameAr,
-      });
-    }
-    if (res.caughtPlayerId) {
-      const victim = room.players.get(res.caughtPlayerId);
-      if (victim && !victim.caught) {
-        victim.caught = true;
-        victim.moving = false;
-        victim.sprinting = false;
+  if (room.phase === 'exploring' && room.extraMonsters.length > 0) {
+    const playerList = Array.from(room.players.values());
+    for (const ex of room.extraMonsters) {
+      if (!ex.active) continue;
+      const res =
+        ex.kind === 'doorkeeper'
+          ? stepDoorkeeperMonster(
+              ex,
+              map,
+              playerList,
+              room.doors,
+              room.wardrobesOccupied,
+              dt,
+              now,
+            )
+          : stepBehindYouMonster(ex, map, playerList, room.doors, dt, now);
+
+      if (res.changed) anyChanged = true;
+
+      if (res.openedDoorId) {
+        const d = map.doors.find((door) => door.id === res.openedDoorId);
+        if (d && !room.doors[d.id]) {
+          room.doors[d.id] = true;
+          const doorY = map.id === 'house' ? getHouseFloorY(d.floor ?? 0) : 0;
+          transport.broadcast(room, {
+            type: 'door:updated',
+            doorId: d.id,
+            open: true,
+          });
+          emitSoundWave(room, transport, 'door', d.x, doorY + 1.1, d.z, 0.72, undefined);
+        }
+      }
+
+      if (res.openedWardrobeId) {
+        const occupantId = room.wardrobesOccupied[res.openedWardrobeId];
+        const w = map.wardrobes.find((wd) => wd.id === res.openedWardrobeId);
+        if (occupantId) {
+          const occupant = room.players.get(occupantId);
+          if (occupant) {
+            releasePlayerWardrobe(room, occupant, transport, now);
+            if (w) {
+              const outDist = (w.depth ?? 0.9) * 0.5 + 0.55;
+              occupant.x = w.x - Math.sin(w.facingYaw) * outDist;
+              occupant.z = w.z - Math.cos(w.facingYaw) * outDist;
+              transport.broadcast(room, {
+                type: 'player:updated',
+                player: toPlayerSnapshot(occupant, now),
+              });
+            }
+            transport.broadcast(room, {
+              type: 'room:notice',
+              text: `${ex.nameAr} فتح الدولاب ولقى ${occupant.name}!`,
+            });
+          }
+        }
+        if (w) {
+          const wY = map.id === 'house' ? getHouseFloorY(w.floor ?? 0) : 0;
+          emitSoundWave(room, transport, 'door', w.x, wY + 1.15, w.z, 0.76, undefined);
+        }
+      } else if (res.rattledWardrobeId) {
+        const w = map.wardrobes.find((wd) => wd.id === res.rattledWardrobeId);
+        if (w) {
+          const wY = map.id === 'house' ? getHouseFloorY(w.floor ?? 0) : 0;
+          emitSoundWave(room, transport, 'door', w.x, wY + 1.1, w.z, 0.5, undefined);
+        }
+      }
+
+      if (res.warned) {
         transport.broadcast(room, {
-          type: 'player:updated',
-          player: toPlayerSnapshot(victim, now),
+          type: 'extraMonster:warning',
+          x: ex.x,
+          y: ex.y,
+          z: ex.z,
+          nameAr: ex.nameAr,
+          kind: ex.kind,
+          action: res.warningAction ?? (ex.kind === 'doorkeeper' ? 'spot' : 'warn'),
         });
-        transport.broadcast(room, {
-          type: 'room:notice',
-          text: `الواقف وراك مسك ${victim.name}!`,
-        });
-        const alive = Array.from(room.players.values()).filter((pl) => !pl.caught);
-        if (alive.length === 0) {
-          endRound(room, 'الواقف وراك مسك كل اللاعبين!', false, transport, now);
+      }
+
+      if (res.caughtPlayerId) {
+        const victim = room.players.get(res.caughtPlayerId);
+        if (victim && !victim.caught) {
+          victim.caught = true;
+          victim.moving = false;
+          victim.sprinting = false;
+          releasePlayerWardrobe(room, victim, transport, now);
+          transport.broadcast(room, {
+            type: 'player:updated',
+            player: toPlayerSnapshot(victim, now),
+          });
+          transport.broadcast(room, {
+            type: 'room:notice',
+            text: `${ex.nameAr} مسك ${victim.name}!`,
+          });
+          const alive = Array.from(room.players.values()).filter((pl) => !pl.caught);
+          if (alive.length === 0) {
+            endRound(room, `${ex.nameAr} مسك كل اللاعبين!`, false, transport, now);
+            return;
+          }
         }
       }
     }
@@ -2607,7 +2878,8 @@ export function stepRoomTick(
       t: now,
       players,
       monster: mSnap,
-      extraMonster: toExtraMonsterSnapshot(room.behindYou),
+      extraMonster: toExtraMonsterSnapshot(room.extraMonsters[0] ?? null),
+      extraMonsters: toExtraMonsterSnapshots(room.extraMonsters),
     });
   }
 }

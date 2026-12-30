@@ -842,30 +842,40 @@ function buildWorldExtras(
   );
   for (const n of map.notes) {
     const nm = new THREE.Mesh(noteGeo, noteMat);
-    nm.position.set(n.x, n.y + 0.02, n.z);
+    nm.position.set(n.x, n.y + 0.01, n.z);
     nm.rotation.y = (n.x * 0.7 + n.z) % Math.PI;
+    if (n.drawerId) {
+      nm.visible = false;
+    }
     group.add(nm);
     noteMeshes.set(n.id, nm);
   }
 
-  // 5. Collectible Keys
+  // 5. Collectible Keys (resting flat on tables, shelves, or drawer bottoms)
   const keyMeshes = new Map<string, THREE.Object3D>();
   const keyMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xfacc15,
       emissive: 0xd97706,
-      emissiveIntensity: 0.9,
+      emissiveIntensity: 0.75,
       metalness: 0.85,
       roughness: 0.25,
     }),
   );
   for (const k of map.keySpawns) {
     const kg = new THREE.Group();
-    kg.position.set(k.x, k.y + 0.22, k.z);
-    const ring = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.11, 0.03, 8, 16)), keyMat);
-    const shaft = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 0.04, 0.04)), keyMat);
-    shaft.position.x = 0.2;
-    kg.add(ring, shaft);
+    kg.position.set(k.x, k.y + 0.022, k.z);
+    kg.rotation.y = (k.x * 0.9 + k.z * 0.6) % (Math.PI * 2);
+    const ring = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.085, 0.022, 8, 16)), keyMat);
+    ring.rotation.x = Math.PI / 2;
+    ring.position.set(-0.08, 0, 0);
+    const shaft = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.026, 0.036)), keyMat);
+    shaft.position.set(0.07, 0, 0);
+    const tooth1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.032, 0.026, 0.065)), keyMat);
+    tooth1.position.set(0.145, 0, 0.032);
+    const tooth2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.028, 0.026, 0.048)), keyMat);
+    tooth2.position.set(0.105, 0, 0.025);
+    kg.add(ring, shaft, tooth1, tooth2);
     kg.visible = false;
     group.add(kg);
     keyMeshes.set(k.id, kg);
@@ -943,9 +953,10 @@ function buildWorldExtras(
 
   for (const tp of map.toolPickups) {
     const crate = new THREE.Group();
-    crate.position.set(tp.x, 0, tp.z);
-    // Natural hand-placed floor angle per spawn coordinate
-    crate.rotation.y = ((tp.x * 1.7 + tp.z * 0.9) % 1) * Math.PI * 0.5;
+    crate.position.set(tp.x, tp.y ?? 0, tp.z);
+    // Align neatly with furniture when rotY is provided; keep legacy angled feel elsewhere
+    crate.rotation.y =
+      tp.rotY !== undefined ? tp.rotY : ((tp.x * 1.7 + tp.z * 0.9) % 1) * Math.PI * 0.5;
 
     const body = new THREE.Mesh(crateBodyGeo, crateBodyMat);
     body.position.y = 0.12;

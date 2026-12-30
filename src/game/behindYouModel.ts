@@ -65,7 +65,21 @@ export function createBehindYouMonster(): BehindYouRig {
   armR.position.set(0.29, 1.32, 0.04);
   armR.rotation.z = -0.07;
 
-  root.add(torso, shoulders, neck, head, armL, armR);
+  // Ground contact shadow disc to anchor silhouette on dark wood and tile floors
+  const shadowGeo = tg(new THREE.CircleGeometry(0.38, 12));
+  shadowGeo.rotateX(-Math.PI * 0.5);
+  const shadowMat = tm(
+    new THREE.MeshBasicMaterial({
+      color: 0x050507,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    }),
+  );
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.position.y = 0.015;
+
+  root.add(torso, shoulders, neck, head, armL, armR, contactShadow);
   root.visible = false;
 
   const update = (

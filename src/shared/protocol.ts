@@ -1,5 +1,14 @@
-import type { ExtraMonsterSnapshot } from './extraMonsters.ts';
+import type {
+  ExtraMonsterAction,
+  ExtraMonsterKind,
+  ExtraMonsterSnapshot,
+} from './extraMonsters.ts';
 import type { ForestMissionState } from './forestMission.ts';
+import type {
+  HouseEscapeItemId,
+  HouseEscapeLockId,
+  HouseEscapeState,
+} from './houseEscape.ts';
 import type { MapId } from './maps/types.ts';
 import type { GameModeId, GameModeSelection, SoundWaveEvent } from './modes/types.ts';
 import type { PuzzlePublicState } from './puzzles/types.ts';
@@ -9,6 +18,10 @@ export const ROOM_CODE_LENGTH = 5;
 export const ROUND_SONG_URL = '/sounds/song.mp3';
 export const ROUND_SONG_DELAY_MS = 45_000;
 export const ROUND_SONG_DURATION_MS = 20_500;
+export const ROUND_SONG_2_URL =
+  '/assets/aistudio/WhatsApp_Audio_2026-12-30_at_1.27.58_PM_ef9b4108.mp4';
+export const ROUND_SONG_2_GAP_AFTER_FIRST_MS = 60_000;
+export const ROUND_SONG_2_DURATION_MS = 18_000;
 
 export type DefenseToolId = 'alarm' | 'pan' | 'water_gun';
 export type EmoteId = 'wave' | 'laugh' | 'scared' | 'point';
@@ -53,6 +66,7 @@ export interface KeyState {
   z: number;
   labelAr: string;
   collected: boolean;
+  drawerId?: string;
 }
 
 export interface GeneratorState {
@@ -66,7 +80,9 @@ export interface GeneratorState {
 export interface ToolPickupState {
   id: string;
   x: number;
+  y?: number;
   z: number;
+  rotY?: number;
   available: boolean;
 }
 
@@ -172,9 +188,11 @@ export interface RoomSnapshot {
   extraMonstersEnabled?: boolean;
   monster: MonsterSnapshot | null;
   extraMonster?: ExtraMonsterSnapshot | null;
+  extraMonsters?: ExtraMonsterSnapshot[];
   blackout: boolean;
   players: PlayerSnapshot[];
   doors: Record<string, boolean>; // true = open
+  drawers?: Record<string, boolean>; // true = open
   wardrobesOccupied: Record<string, string>; // wardrobeId -> playerId
   brokenProps: string[];
   bananas: BananaState[];
@@ -192,6 +210,7 @@ export interface RoomSnapshot {
   exitUnlocked: boolean;
   gate?: CemeteryGateState | null;
   forestMission?: ForestMissionState | null;
+  houseEscape?: Omit<HouseEscapeState, 'keypadCode'> | null;
   endSummary: EndRoundSummary | null;
 }
 
@@ -232,6 +251,7 @@ export type ClientMessage =
     }
   | { type: 'player:flashlight'; on: boolean }
   | { type: 'door:toggle'; doorId: string }
+  | { type: 'drawer:toggle'; drawerId: string }
   | { type: 'wardrobe:toggle'; wardrobeId: string }
   | { type: 'prop:break'; propId: string }
   | { type: 'banana:throw' }
@@ -252,6 +272,9 @@ export type ClientMessage =
   | { type: 'forest:lightCandle' }
   | { type: 'forest:solvePortraits'; order: number[] }
   | { type: 'forest:openSafe'; code: string }
+  | { type: 'houseEscape:pickup'; itemId: HouseEscapeItemId }
+  | { type: 'houseEscape:readCodeNote' }
+  | { type: 'houseEscape:unlockLock'; lockId: HouseEscapeLockId; code?: string }
   | { type: 'tool:use' }
   | { type: 'tool:pickup'; pickupId: string }
   | { type: 'sound:voice'; level: number }
@@ -272,11 +295,12 @@ export type ServerMessage =
   | { type: 'room:blackout'; blackout: boolean }
   | { type: 'room:notice'; text: string }
   | { type: 'room:ended'; summary: EndRoundSummary }
-  | { type: 'world:tick'; t: number; players: PlayerSnapshot[]; monster?: MonsterSnapshot | null; extraMonster?: ExtraMonsterSnapshot | null }
-  | { type: 'extraMonster:warning'; x: number; y: number; z: number; nameAr: string }
+  | { type: 'world:tick'; t: number; players: PlayerSnapshot[]; monster?: MonsterSnapshot | null; extraMonster?: ExtraMonsterSnapshot | null; extraMonsters?: ExtraMonsterSnapshot[] }
+  | { type: 'extraMonster:warning'; x: number; y: number; z: number; nameAr: string; kind?: ExtraMonsterKind; action?: ExtraMonsterAction }
   | { type: 'monster:alert'; x: number; z: number }
   | { type: 'monster:catch'; playerId: string; x: number; z: number }
   | { type: 'door:updated'; doorId: string; open: boolean }
+  | { type: 'drawer:updated'; drawerId: string; open: boolean }
   | { type: 'wardrobe:updated'; wardrobeId: string; playerId: string | null }
   | { type: 'prop:broken'; propId: string; x: number; y: number; z: number; material: 'glass' | 'ceramic' }
   | { type: 'banana:added'; banana: BananaState }
@@ -302,10 +326,17 @@ export type ServerMessage =
         | 'wolf'
         | 'unlock';
     }
+  | {
+      type: 'houseEscape:updated';
+      state: Omit<HouseEscapeState, 'keypadCode'>;
+      unlockedLockId?: HouseEscapeLockId;
+      bannerAr?: string;
+    }
+  | { type: 'houseEscape:codeNote'; code: string; titleAr: string }
   | { type: 'tool:used'; playerId: string; tool: DefenseToolId; x: number; y: number; z: number; chargesLeft: number }
   | { type: 'tool:pickupsUpdated'; pickups: ToolPickupState[] }
   | { type: 'sound:wave'; wave: SoundWaveEvent }
-  | { type: 'round:song'; startedAt: number; url: string }
+  | { type: 'round:song'; startedAt: number; url: string; durationMs?: number }
   | { type: 'rtc:offer'; fromId: string; sdp: RtcSessionDesc }
   | { type: 'rtc:answer'; fromId: string; sdp: RtcSessionDesc }
   | { type: 'rtc:ice'; fromId: string; candidate: RtcIceCandidate }
