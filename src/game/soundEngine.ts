@@ -489,9 +489,21 @@ class SoundEngine {
     } else {
       (panner as PannerNode & { setPosition: (x: number, y: number, z: number) => void }).setPosition(x, y, z);
     }
-    panner.connect(this.dryGain ?? this.masterGain);
+    const vertDiff = Math.abs(y - this.listenerY);
+    const floorGainVal = vertDiff >= 5.6 ? 0.14 : vertDiff >= 2.2 ? 0.42 : 1.0;
+    const destNode = this.dryGain ?? this.masterGain;
+    let outNode: AudioNode = panner;
+    let floorGain: GainNode | null = null;
+    if (floorGainVal < 1.0) {
+      floorGain = ctx.createGain();
+      floorGain.gain.value = floorGainVal;
+      panner.connect(floorGain);
+      outNode = floorGain;
+    }
+
+    outNode.connect(destNode);
     if (this.convolver) {
-      panner.connect(this.convolver);
+      outNode.connect(this.convolver);
     }
 
     return {
@@ -499,6 +511,7 @@ class SoundEngine {
       cleanup: () => {
         try {
           panner.disconnect();
+          floorGain?.disconnect();
         } catch {
           // ignore
         }
@@ -643,6 +656,59 @@ class SoundEngine {
     filter.connect(g);
     g.connect(dest.input);
     nSrc.start(now, 0.2, 0.04);
+  }
+
+  playGateCreak(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.noiseBuffer || ctx.state !== 'running' || this.muted) return;
+
+    const dest = this.createDestination(true, x, y, z, 2.5, 42);
+    if (!dest) return;
+    const now = ctx.currentTime;
+
+    // Metallic latch clunk
+    const latch = ctx.createBufferSource();
+    latch.buffer = this.noiseBuffer;
+    const lFilter = ctx.createBiquadFilter();
+    lFilter.type = 'bandpass';
+    lFilter.frequency.value = 1150;
+    lFilter.Q.value = 5.5;
+    const lGain = ctx.createGain();
+    lGain.gain.setValueAtTime(0.42, now);
+    lGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    latch.connect(lFilter);
+    lFilter.connect(lGain);
+    lGain.connect(dest.input);
+    latch.start(now, 0.08, 0.15);
+
+    // Long rusty iron hinge creak
+    const creakA = ctx.createOscillator();
+    creakA.type = 'sawtooth';
+    const bpA = ctx.createBiquadFilter();
+    bpA.type = 'bandpass';
+    bpA.frequency.setValueAtTime(680, now + 0.1);
+    bpA.frequency.exponentialRampToValueAtTime(340, now + 0.68);
+    bpA.frequency.exponentialRampToValueAtTime(790, now + 1.25);
+    bpA.frequency.exponentialRampToValueAtTime(420, now + 1.8);
+    bpA.Q.value = 11;
+
+    const gA = ctx.createGain();
+    gA.gain.setValueAtTime(0.001, now + 0.08);
+    gA.gain.linearRampToValueAtTime(0.22, now + 0.32);
+    gA.gain.linearRampToValueAtTime(0.09, now + 0.72);
+    gA.gain.linearRampToValueAtTime(0.2, now + 1.18);
+    gA.gain.exponentialRampToValueAtTime(0.001, now + 1.95);
+
+    creakA.frequency.setValueAtTime(92, now + 0.08);
+    creakA.frequency.linearRampToValueAtTime(64, now + 0.68);
+    creakA.frequency.linearRampToValueAtTime(108, now + 1.25);
+    creakA.frequency.linearRampToValueAtTime(76, now + 1.9);
+
+    creakA.connect(bpA);
+    bpA.connect(gA);
+    gA.connect(dest.input);
+    creakA.start(now + 0.08);
+    creakA.stop(now + 2.0);
   }
 
   playDoor(x: number, y: number, z: number, opening: boolean): void {
@@ -1257,6 +1323,231 @@ class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.085);
     window.setTimeout(dest.cleanup, 260);
+  }
+
+  /** Heavy wood slam when the small cemetery house door locks behind players */
+  playDoorSlam(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 3.0, 28);
+    if (!dest) return;
+
+    const sub = ctx.createOscillator();
+    sub.type = 'triangle';
+    sub.frequency.setValueAtTime(140, now);
+    sub.frequency.exponentialRampToValueAtTime(34, now + 0.34);
+    const subG = ctx.createGain();
+    subG.gain.setValueAtTime(0.001, now);
+    subG.gain.linearRampToValueAtTime(0.65, now + 0.01);
+    subG.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    sub.connect(subG);
+    subG.connect(dest.input);
+
+    if (!this.noiseBuffer) {
+      sub.start(now);
+      sub.stop(now + 0.5);
+      window.setTimeout(dest.cleanup, 700);
+      return;
+    }
+    const n = ctx.createBufferSource();
+    n.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(920, now);
+    filter.frequency.exponentialRampToValueAtTime(180, now + 0.25);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.42, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+    n.connect(filter);
+    filter.connect(ng);
+    ng.connect(dest.input);
+
+    sub.start(now);
+    n.start(now);
+    sub.stop(now + 0.5);
+    n.stop(now + 0.28);
+    window.setTimeout(dest.cleanup, 700);
+  }
+
+  /** Three eerie muffled knocks coming from the ceiling above the cemetery house */
+  playCeilingKnock(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 2.5, 22);
+    if (!dest) return;
+
+    [0, 0.24, 0.49].forEach((offset, i) => {
+      const t = now + offset;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(118 - i * 8, t);
+      osc.frequency.exponentialRampToValueAtTime(48, t + 0.11);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.38, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(g);
+      g.connect(dest.input);
+      osc.start(t);
+      osc.stop(t + 0.16);
+    });
+    window.setTimeout(dest.cleanup, 900);
+  }
+
+  /** Metallic haunting brass bell chime for أبو جرس */
+  playBellChime(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 3.5, 34);
+    if (!dest) return;
+
+    const freqs = [440, 880, 1188, 1760];
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      osc.type = idx === 0 ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(f, now);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.18 / (idx + 1), now + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + 1.8 - idx * 0.2);
+      osc.connect(g);
+      g.connect(dest.input);
+      osc.start(now);
+      osc.stop(now + 1.9);
+    });
+    window.setTimeout(dest.cleanup, 2100);
+  }
+
+  /** Low wolf growl / distant howl when wolves spawn or prowl */
+  playWolfGrowl(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 3.0, 32);
+    if (!dest) return;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(92, now);
+    osc.frequency.linearRampToValueAtTime(118, now + 0.35);
+    osc.frequency.exponentialRampToValueAtTime(64, now + 0.95);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 320;
+    filter.Q.value = 2.0;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.28, now + 0.14);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.0);
+    osc.connect(filter);
+    filter.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 1.05);
+    window.setTimeout(dest.cleanup, 1250);
+  }
+
+  /** Crisp match strike / lantern flame puff */
+  playMatchLight(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 1.8, 16);
+    if (!dest) return;
+
+    if (!this.noiseBuffer) {
+      window.setTimeout(dest.cleanup, 100);
+      return;
+    }
+    const n = ctx.createBufferSource();
+    n.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(2400, now);
+    filter.frequency.exponentialRampToValueAtTime(520, now + 0.28);
+    filter.Q.value = 1.6;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.32, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+    n.connect(filter);
+    filter.connect(g);
+    g.connect(dest.input);
+    n.start(now);
+    n.stop(now + 0.32);
+    window.setTimeout(dest.cleanup, 520);
+  }
+
+  /** Mechanical latch click + resonant unlock chime for the safe & doors */
+  playSafeUnlock(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 2.0, 18);
+    if (!dest) return;
+
+    [523.25, 659.25, 783.99].forEach((freq, i) => {
+      const t = now + i * 0.09;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.18, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
+      osc.connect(g);
+      g.connect(dest.input);
+      osc.start(t);
+      osc.stop(t + 0.4);
+    });
+    window.setTimeout(dest.cleanup, 700);
+  }
+
+  /** Hollow warning breath + low pulse before 'الواقف وراك' attacks */
+  playBehindYouWarning(x: number, y: number, z: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || ctx.state !== 'running' || this.muted) return;
+    const now = ctx.currentTime;
+    const dest = this.createDestination(true, x, y, z, 2.2, 24);
+    if (!dest) return;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(62, now);
+    osc.frequency.exponentialRampToValueAtTime(124, now + 0.55);
+    osc.frequency.exponentialRampToValueAtTime(48, now + 1.15);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.36, now + 0.25);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+    osc.connect(g);
+    g.connect(dest.input);
+    osc.start(now);
+    osc.stop(now + 1.25);
+
+    if (this.noiseBuffer) {
+      const n = ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(420, now);
+      bp.frequency.linearRampToValueAtTime(980, now + 0.7);
+      bp.Q.value = 3.2;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.001, now);
+      ng.gain.linearRampToValueAtTime(0.18, now + 0.35);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 1.05);
+      n.connect(bp);
+      bp.connect(ng);
+      ng.connect(dest.input);
+      n.start(now);
+      n.stop(now + 1.1);
+    }
+
+    window.setTimeout(dest.cleanup, 1400);
   }
 }
 

@@ -7,6 +7,7 @@ import {
   WARDROBE_INTERACT_DIST,
   getWardrobeInsidePosition,
 } from '../shared/houseMap';
+import { getHouseFloorIndex, getHouseFloorY } from '../shared/houseFloors';
 import {
   getFloorTypeForMap,
   getMapDefinition,
@@ -18,8 +19,15 @@ import {
 import { getModeDefinition, type GameModeId, type SoundWaveEvent } from '../shared/modes';
 import { stepPlayerPhysics, type PlayerKinematics } from '../shared/movement';
 import {
+  CEMETERY_HOUSE_DOOR_ID,
+  CEMETERY_HOUSE_PROPS,
+  type ForestMissionState,
+} from '../shared/forestMission';
+import { CEMETERY_GATE_ID, CEMETERY_GRAVES } from '../shared/maps/forest';
+import {
   EMOTE_LIST,
   type BananaState,
+  type CemeteryGateState,
   type EmoteId,
   type GeneratorState,
   type KeyState,
@@ -28,6 +36,8 @@ import {
   type ToolPickupState,
 } from '../shared/protocol';
 import type { PuzzlePublicState } from '../shared/puzzles';
+import type { ExtraMonsterSnapshot } from '../shared/extraMonsters';
+import { createBehindYouMonster } from './behindYouModel';
 import { createCrawlerMonster } from './crawlerModel';
 import { createPlayerAvatar, type RemotePlayerRig } from './houseBuilder';
 import { soundEngine } from './soundEngine';
@@ -46,6 +56,14 @@ export interface InteractionPrompt {
     | 'pickup'
     | 'puzzle'
     | 'puzzle-part'
+    | 'gate-part'
+    | 'forest-lantern'
+    | 'forest-grave-note'
+    | 'forest-grave'
+    | 'forest-matches'
+    | 'forest-candle'
+    | 'forest-portraits'
+    | 'forest-safe'
     | 'exit'
     | 'tag';
   id: string;
@@ -96,7 +114,9 @@ export interface WorldSyncState {
   activeMode: GameModeId;
   toolsEnabled: boolean;
   monsterEnabled: boolean;
+  extraMonstersEnabled?: boolean;
   monster: MonsterSnapshot | null;
+  extraMonster: ExtraMonsterSnapshot | null;
   monsterScareUntil: number;
   blackout: boolean;
   blindVisionPreview: boolean;
@@ -110,6 +130,8 @@ export interface WorldSyncState {
   generators: GeneratorState[];
   toolPickups: ToolPickupState[];
   puzzles: PuzzlePublicState[];
+  gate: CemeteryGateState | null;
+  forestMission: ForestMissionState | null;
   exitUnlocked: boolean;
   seekerId: string | null;
   latestServerSelf: PlayerSnapshot | null;
@@ -154,6 +176,14 @@ interface HorrorViewportProps {
   onPickupTool: (pickupId: string) => void;
   onOpenPuzzle: (puzzleId: string) => void;
   onTriggerPuzzlePart: (puzzleId: string, partId: string) => void;
+  onGatePickup: (partId: string) => void;
+  onForestLightLantern: (lanternId: string) => void;
+  onForestReadGraveNote: () => void;
+  onForestInspectGrave: (graveIndex: number) => void;
+  onForestPickupMatches: () => void;
+  onForestLightCandle: () => void;
+  onForestOpenPortraits: () => void;
+  onForestOpenSafe: () => void;
   onEscapeExit: () => void;
   onTagPlayer: (targetId: string) => void;
   onBananaSlip: (bananaId: string) => void;
@@ -253,6 +283,14 @@ export function HorrorViewport({
   onPickupTool,
   onOpenPuzzle,
   onTriggerPuzzlePart,
+  onGatePickup,
+  onForestLightLantern,
+  onForestReadGraveNote,
+  onForestInspectGrave,
+  onForestPickupMatches,
+  onForestLightCandle,
+  onForestOpenPortraits,
+  onForestOpenSafe,
   onEscapeExit,
   onTagPlayer,
   onBananaSlip,
@@ -277,6 +315,14 @@ export function HorrorViewport({
     onPickupTool,
     onOpenPuzzle,
     onTriggerPuzzlePart,
+    onGatePickup,
+    onForestLightLantern,
+    onForestReadGraveNote,
+    onForestInspectGrave,
+    onForestPickupMatches,
+    onForestLightCandle,
+    onForestOpenPortraits,
+    onForestOpenSafe,
     onEscapeExit,
     onTagPlayer,
     onBananaSlip,
@@ -300,6 +346,14 @@ export function HorrorViewport({
     onPickupTool,
     onOpenPuzzle,
     onTriggerPuzzlePart,
+    onGatePickup,
+    onForestLightLantern,
+    onForestReadGraveNote,
+    onForestInspectGrave,
+    onForestPickupMatches,
+    onForestLightCandle,
+    onForestOpenPortraits,
+    onForestOpenSafe,
     onEscapeExit,
     onTagPlayer,
     onBananaSlip,
@@ -334,9 +388,9 @@ export function HorrorViewport({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    // Lower pixel ratio cap on mobile for smooth FPS
+    // Cap pixelRatio to <= 1.5 for smooth mobile and desktop FPS
     renderer.setPixelRatio(
-      isSoftwareGl ? 1 : isMobile ? Math.min(window.devicePixelRatio, 1.25) : Math.min(window.devicePixelRatio, 2),
+      isSoftwareGl ? 1 : isMobile ? Math.min(window.devicePixelRatio, 1.25) : Math.min(window.devicePixelRatio, 1.5),
     );
     renderer.shadowMap.enabled = !lowPerf;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -372,7 +426,8 @@ export function HorrorViewport({
     const hemi = new THREE.HemisphereLight(0x465d78, 0x1b1510, 0.42);
     scene.add(hemi);
 
-    const textures = createHouseTextures(isMobile ? 2 : renderer.capabilities.getMaxAnisotropy());
+    const maxAniso = lowPerf ? 2 : Math.min(4, renderer.capabilities.getMaxAnisotropy());
+    const textures = createHouseTextures(maxAniso, lowPerf);
     let activeMapId: MapId = syncRef.current.mapId || 'house';
     let activeMap: MapDefinition = getMapDefinition(activeMapId);
     let house: BuiltWorld = buildWorldForMap(activeMap, textures, isSoftwareGl, isMobile);
@@ -508,14 +563,24 @@ export function HorrorViewport({
     crawler.root.visible = false;
     crawler.setLastStrideStep(() => {
       if (crawler.root.visible) {
-        soundEngine.playCrawlerStep(crawler.root.position.x, 0.25, crawler.root.position.z);
+        soundEngine.playCrawlerStep(crawler.root.position.x, crawler.root.position.y + 0.25, crawler.root.position.z);
       }
     });
     scene.add(crawler.root);
     let crawlerX = 0;
+    let crawlerY = 0;
     let crawlerZ = -6;
     let crawlerYaw = 0;
     let crawlerInitialized = false;
+
+    // Original lightweight monster: "الواقف وراك" (House map only, non-bloody)
+    const behindYou = createBehindYouMonster();
+    scene.add(behindYou.root);
+    let byX = 4.1;
+    let byY = 0;
+    let byZ = -5.6;
+    let byYaw = 0;
+    let byInit = false;
 
     // Shared geometries for expanding 3D sonar sound waves (zero per-wave geometry allocation)
     const waveRingGeo = new THREE.RingGeometry(0.84, 1.0, 32);
@@ -609,7 +674,7 @@ export function HorrorViewport({
       const state = syncRef.current;
       const self = state.selfId ? state.players.find((p) => p.id === state.selfId) : undefined;
       const hiding = Boolean(self?.hidingInWardrobeId);
-      const roomName = getRoomNameForMap(activeMap, kin.x, kin.z);
+      const roomName = getRoomNameForMap(activeMap, kin.x, kin.z, kin.y);
       const batteryInt = Math.round(batteryLevel);
       const sig = `${roomName}|${flashlightOn}|${batteryInt}|${hiding}|${pointerLocked}|${currentFps}|${curPrompt?.kind ?? ''}|${curPrompt?.id ?? ''}|${curPrompt?.label ?? ''}`;
       if (force || sig !== lastHudSignature) {
@@ -643,10 +708,14 @@ export function HorrorViewport({
       let best: InteractionPrompt | null = null;
       let bestDist = Infinity;
 
+      const selfY = kin.y;
+      const isHouseMap = activeMap.id === 'house';
+      const sameFloor = (itemY: number) => !isHouseMap || Math.abs(selfY - itemY) <= 2.3;
+
       // Hide & Seek tag prompt for seeker
       if (state.activeMode === 'hide_seek' && state.seekerId === self.id) {
         for (const other of state.players) {
-          if (other.id === self.id || other.found) continue;
+          if (other.id === self.id || other.found || !sameFloor(other.y)) continue;
           const d = Math.hypot(kin.x - other.x, kin.z - other.z);
           if (d <= 2.6 && d < bestDist) {
             bestDist = d;
@@ -655,19 +724,21 @@ export function HorrorViewport({
         }
       }
 
-      // Exit door
-      const exitDist = Math.hypot(kin.x - activeMap.exitDoor.x, kin.z - activeMap.exitDoor.z);
-      if (exitDist <= 3.0 && exitDist < bestDist) {
-        bestDist = exitDist;
-        best = {
-          kind: 'exit',
-          id: 'exit',
-          label: state.exitUnlocked ? 'اهرب من المكان!' : 'باب الخروج مقفول',
-        };
+      // Exit door (ground floor)
+      if (sameFloor(0)) {
+        const exitDist = Math.hypot(kin.x - activeMap.exitDoor.x, kin.z - activeMap.exitDoor.z);
+        if (exitDist <= 3.0 && exitDist < bestDist) {
+          bestDist = exitDist;
+          best = {
+            kind: 'exit',
+            id: 'exit',
+            label: state.exitUnlocked ? 'اهرب من المكان!' : 'باب الخروج مقفول',
+          };
+        }
       }
 
       for (const k of state.keys) {
-        if (k.collected) continue;
+        if (k.collected || !sameFloor(k.y)) continue;
         const d = Math.hypot(kin.x - k.x, kin.z - k.z);
         if (d <= 2.5 && d < bestDist) {
           bestDist = d;
@@ -675,7 +746,86 @@ export function HorrorViewport({
         }
       }
 
-      if (state.activeMode === 'generators') {
+      if (state.gate && !state.gate.unlocked) {
+        for (const pt of state.gate.parts) {
+          if (pt.collected || !sameFloor(pt.y)) continue;
+          const d = Math.hypot(kin.x - pt.x, kin.z - pt.z);
+          if (d <= 2.6 && d < bestDist) {
+            bestDist = d;
+            best = { kind: 'gate-part', id: pt.id, label: 'خد جزء مفتاح البوابة' };
+          }
+        }
+      }
+
+      if (state.forestMission) {
+        const fm = state.forestMission;
+        if (fm.stage === 'lanterns') {
+          for (const l of fm.lanterns) {
+            if (l.lit) continue;
+            const d = Math.hypot(kin.x - l.x, kin.z - l.z);
+            if (d <= 2.7 && d < bestDist) {
+              bestDist = d;
+              best = { kind: 'forest-lantern', id: l.id, label: 'ولّع الفانوس' };
+            }
+          }
+        }
+        if (!fm.missingGraveFound && (fm.stage === 'missing_grave' || fm.stage === 'lanterns' || fm.stage === 'gate')) {
+          const nd = Math.hypot(kin.x - fm.graveNotePos.x, kin.z - fm.graveNotePos.z);
+          if (nd <= 2.7 && nd < bestDist) {
+            bestDist = nd;
+            best = { kind: 'forest-grave-note', id: 'grave-note', label: 'اقرأ ورقة القبر المفقود' };
+          }
+        }
+        if (fm.stage === 'missing_grave') {
+          for (let i = 0; i < CEMETERY_GRAVES.length; i++) {
+            const gv = CEMETERY_GRAVES[i];
+            const d = Math.hypot(kin.x - gv.x, kin.z - gv.z);
+            if (d <= 2.25 && d < bestDist) {
+              bestDist = d;
+              best = { kind: 'forest-grave', id: String(i), label: 'افتح القبر' };
+            }
+          }
+        }
+        if (fm.cottageTrapped) {
+          if (!fm.matchesFound) {
+            const md = Math.hypot(kin.x - fm.matchesPos.x, kin.z - fm.matchesPos.z);
+            if (md <= 2.6 && md < bestDist) {
+              bestDist = md;
+              best = { kind: 'forest-matches', id: 'matches', label: 'خد علبة الكبريت' };
+            }
+          }
+          if (!fm.candleLit) {
+            const cd = Math.hypot(kin.x - CEMETERY_HOUSE_PROPS.candle.x, kin.z - CEMETERY_HOUSE_PROPS.candle.z);
+            if (cd <= 2.6 && cd < bestDist) {
+              bestDist = cd;
+              best = {
+                kind: 'forest-candle',
+                id: 'candle',
+                label: fm.matchesFound ? 'ولّع الشمعة' : 'محتاج علبة الكبريت',
+              };
+            }
+          }
+          if (!fm.portraitsSolved) {
+            const pd = Math.hypot(kin.x - CEMETERY_HOUSE_PROPS.portraits.x, kin.z - CEMETERY_HOUSE_PROPS.portraits.z);
+            if (pd <= 2.8 && pd < bestDist) {
+              bestDist = pd;
+              best = { kind: 'forest-portraits', id: 'portraits', label: 'رتّب صور العيلة' };
+            }
+          }
+          if (!fm.safeOpened) {
+            const sd = Math.hypot(kin.x - CEMETERY_HOUSE_PROPS.safe.x, kin.z - CEMETERY_HOUSE_PROPS.safe.z);
+            if (sd <= 2.7 && sd < bestDist) {
+              bestDist = sd;
+              best = { kind: 'forest-safe', id: 'safe', label: 'افتح الخزنة (4 أرقام)' };
+            }
+          }
+        }
+      }
+
+      if (
+        (state.activeMode === 'generators' || state.forestMission?.stage === 'generators') &&
+        sameFloor(0)
+      ) {
         for (const g of state.generators) {
           if (g.on) continue;
           const d = Math.hypot(kin.x - g.x, kin.z - g.z);
@@ -686,7 +836,7 @@ export function HorrorViewport({
         }
       }
 
-      if (state.toolsEnabled) {
+      if (state.toolsEnabled && sameFloor(0)) {
         for (const tp of state.toolPickups) {
           if (!tp.available) continue;
           const d = Math.hypot(kin.x - tp.x, kin.z - tp.z);
@@ -701,7 +851,7 @@ export function HorrorViewport({
         if (pz.solved) continue;
         if (pz.secondaryPoints) {
           for (const pt of pz.secondaryPoints) {
-            if (pt.active) continue;
+            if (pt.active || !sameFloor(pt.y)) continue;
             const d = Math.hypot(kin.x - pt.x, kin.z - pt.z);
             if (d <= 2.5 && d < bestDist) {
               bestDist = d;
@@ -714,7 +864,10 @@ export function HorrorViewport({
             }
           }
         }
-        if (pz.kind === 'code' || pz.kind === 'sequence' || pz.kind === 'clock' || pz.kind === 'rhythm') {
+        if (
+          (pz.kind === 'code' || pz.kind === 'sequence' || pz.kind === 'clock' || pz.kind === 'rhythm') &&
+          sameFloor(pz.y)
+        ) {
           const d = Math.hypot(kin.x - pz.x, kin.z - pz.z);
           if (d <= 2.6 && d < bestDist) {
             bestDist = d;
@@ -724,6 +877,7 @@ export function HorrorViewport({
       }
 
       for (const n of activeMap.notes) {
+        if (!sameFloor(n.y)) continue;
         const d = Math.hypot(kin.x - n.x, kin.z - n.z);
         if (d <= 2.2 && d < bestDist) {
           bestDist = d;
@@ -732,7 +886,7 @@ export function HorrorViewport({
       }
 
       for (const pr of activeMap.props) {
-        if (state.brokenProps.includes(pr.id)) continue;
+        if (state.brokenProps.includes(pr.id) || !sameFloor(pr.y)) continue;
         const d = Math.hypot(kin.x - pr.x, kin.z - pr.z);
         if (d <= 2.1 && d < bestDist) {
           bestDist = d;
@@ -741,19 +895,44 @@ export function HorrorViewport({
       }
 
       for (const d of activeMap.doors) {
+        const doorY = isHouseMap ? getHouseFloorY(d.floor ?? 0) : 0;
+        if (!sameFloor(doorY)) continue;
         const dist = Math.hypot(kin.x - d.x, kin.z - d.z);
         if (dist <= DOOR_INTERACT_DIST && dist < bestDist) {
           bestDist = dist;
-          const isOpen = Boolean(state.doors[d.id]);
-          best = {
-            kind: 'door',
-            id: d.id,
-            label: isOpen ? `اقفل ${d.label}` : `افتح ${d.label}`,
-          };
+          if (d.id === CEMETERY_GATE_ID && state.gate && !state.gate.unlocked) {
+            const got = state.gate.parts.filter((p) => p.collected).length;
+            best = {
+              kind: 'door',
+              id: d.id,
+              label: `البوابة مقفولة (${got}/${state.gate.parts.length})`,
+            };
+          } else if (d.id === CEMETERY_HOUSE_DOOR_ID && state.forestMission && !state.forestMission.cottageUnlocked) {
+            best = {
+              kind: 'door',
+              id: d.id,
+              label: 'البيت مقفول — دوّروا على القبر المفقود',
+            };
+          } else if (d.id === CEMETERY_HOUSE_DOOR_ID && state.forestMission && state.forestMission.cottageTrapped && !state.forestMission.exitKeyFound) {
+            best = {
+              kind: 'door',
+              id: d.id,
+              label: 'الباب اتقفل! هاتوا مفتاح الخزنة',
+            };
+          } else {
+            const isOpen = Boolean(state.doors[d.id]);
+            best = {
+              kind: 'door',
+              id: d.id,
+              label: isOpen ? `اقفل ${d.label}` : `افتح ${d.label}`,
+            };
+          }
         }
       }
 
       for (const w of activeMap.wardrobes) {
+        const wY = isHouseMap ? getHouseFloorY(w.floor ?? 0) : 0;
+        if (!sameFloor(wY)) continue;
         const dist = Math.hypot(kin.x - w.x, kin.z - w.z);
         if (dist <= WARDROBE_INTERACT_DIST && dist < bestDist) {
           const occupied = Boolean(state.wardrobesOccupied[w.id]);
@@ -802,6 +981,30 @@ export function HorrorViewport({
           if (prompt.secondaryId) {
             callbacksRef.current.onTriggerPuzzlePart(prompt.id, prompt.secondaryId);
           }
+          break;
+        case 'gate-part':
+          callbacksRef.current.onGatePickup(prompt.id);
+          break;
+        case 'forest-lantern':
+          callbacksRef.current.onForestLightLantern(prompt.id);
+          break;
+        case 'forest-grave-note':
+          callbacksRef.current.onForestReadGraveNote();
+          break;
+        case 'forest-grave':
+          callbacksRef.current.onForestInspectGrave(Number(prompt.id));
+          break;
+        case 'forest-matches':
+          callbacksRef.current.onForestPickupMatches();
+          break;
+        case 'forest-candle':
+          callbacksRef.current.onForestLightCandle();
+          break;
+        case 'forest-portraits':
+          callbacksRef.current.onForestOpenPortraits();
+          break;
+        case 'forest-safe':
+          callbacksRef.current.onForestOpenSafe();
           break;
         case 'exit':
           callbacksRef.current.onEscapeExit();
@@ -1257,9 +1460,20 @@ export function HorrorViewport({
         sc.bulbMat.emissiveIntensity = 1.4 * factor;
       }
 
+      // 1a. Multi-floor culling on House map: render only player's current floor + adjacent floor(s)
+      const selfFloorIdx = activeMap.id === 'house' && state.phase === 'exploring' ? getHouseFloorIndex(kin.y) : 0;
+      if (house.floorGroups) {
+        for (let fi = 0; fi < house.floorGroups.length; fi++) {
+          house.floorGroups[fi].visible = Math.abs(fi - selfFloorIdx) <= 1;
+        }
+        house.dustPoints.position.y = getHouseFloorY(selfFloorIdx);
+      }
+
       // 1b. Sync dynamic world extras (broken props, keys, generators, tool pickups, bananas, shards)
       for (const [pid, obj] of house.extras.propMeshes.entries()) {
-        obj.visible = !state.brokenProps.includes(pid);
+        const pDef = activeMap.id === 'house' ? activeMap.props.find((it) => it.id === pid) : undefined;
+        const pFloorOk = !pDef || Math.abs((pDef.floor ?? 0) - selfFloorIdx) <= 1;
+        obj.visible = pFloorOk && !state.brokenProps.includes(pid);
       }
       const showKeys = state.activeMode === 'keys' || state.activeMode === 'friday_night';
       for (const [kid, obj] of house.extras.keyMeshes.entries()) {
@@ -1269,11 +1483,15 @@ export function HorrorViewport({
           obj.rotation.y = elapsed * 1.8;
         }
       }
-      const showGens = state.activeMode === 'generators';
+      const showGens =
+        state.activeMode === 'generators' ||
+        state.forestMission?.stage === 'generators' ||
+        state.forestMission?.stage === 'escape';
       for (const [gid, gm] of house.extras.genMeshes.entries()) {
         const g = state.generators.find((it) => it.id === gid);
         gm.group.visible = Boolean(showGens && g);
         if (g) {
+          gm.group.position.set(g.x, 0, g.z);
           gm.mat.color.setHex(g.on ? 0x22c55e : 0xef4444);
           gm.mat.emissive.setHex(g.on ? 0x22c55e : 0xef4444);
         }
@@ -1324,15 +1542,118 @@ export function HorrorViewport({
           for (const pt of pz.secondaryPoints) {
             const pkey = `${pz.id}:${pt.id}`;
             if (!house.extras.partMeshes.has(pkey)) {
-              const pmat = new THREE.MeshStandardMaterial({
-                color: 0x38bdf8,
-                emissive: 0x0284c7,
-                emissiveIntensity: 0.85,
-              });
-              const pm = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 10), pmat);
-              pm.position.set(pt.x, pt.y + 0.15, pt.z);
-              house.extras.group.add(pm);
-              house.extras.partMeshes.set(pkey, { puzzleId: pz.id, partId: pt.id, mesh: pm, mat: pmat });
+              const g = new THREE.Group();
+              const label = pt.labelAr || '';
+              if (pt.id === 'wood' || label.includes('حطب')) {
+                // Stacked firewood log bundle tied with twine
+                const logMat = new THREE.MeshStandardMaterial({ color: 0x4b3321, roughness: 0.94, metalness: 0.02 });
+                const endMat = new THREE.MeshStandardMaterial({ color: 0x8d6c47, roughness: 0.92, metalness: 0.02 });
+                const logGeo = new THREE.CylinderGeometry(0.068, 0.072, 0.56, 7);
+                logGeo.rotateZ(Math.PI / 2);
+                const ropeMat = new THREE.MeshStandardMaterial({ color: 0x7d6b4d, roughness: 0.96 });
+                const l1 = new THREE.Mesh(logGeo, logMat);
+                l1.position.set(0, 0.07, -0.08);
+                const l2 = new THREE.Mesh(logGeo, logMat);
+                l2.position.set(0, 0.07, 0.08);
+                const l3 = new THREE.Mesh(logGeo, endMat);
+                l3.position.set(0, 0.17, 0);
+                l3.rotation.y = 0.08;
+                const band = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.012, 5, 10), ropeMat);
+                band.rotation.y = Math.PI / 2;
+                band.position.set(0, 0.1, 0);
+                g.position.set(pt.x, 0.0, pt.z);
+                g.rotation.y = 0.35;
+                g.add(l1, l2, l3, band);
+              } else if (
+                pt.id === 'paper' ||
+                pt.id.startsWith('mp') ||
+                label.includes('ورق') ||
+                label.includes('خريطة')
+              ) {
+                // Aged parchment paper / torn map sheet resting flat
+                const paperMat = new THREE.MeshStandardMaterial({
+                  color: 0xd8c9a8,
+                  emissive: 0x262015,
+                  emissiveIntensity: 0.25,
+                  roughness: 0.92,
+                  side: THREE.DoubleSide,
+                });
+                const sheet = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.012, 0.28), paperMat);
+                sheet.position.y = 0.01;
+                const fold = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.014, 0.22), paperMat);
+                fold.position.set(0.08, 0.022, -0.02);
+                fold.rotation.y = 0.28;
+                fold.rotation.z = 0.06;
+                g.position.set(pt.x, pt.y >= 0.78 ? pt.y - 0.02 : 0.03, pt.z);
+                g.rotation.y = pt.id.charCodeAt(0) * 0.7;
+                g.add(sheet, fold);
+              } else if (pt.id === 'match' || label.includes('كبريت')) {
+                const boxMat = new THREE.MeshStandardMaterial({ color: 0x7c3e2b, roughness: 0.88 });
+                const stripMat = new THREE.MeshStandardMaterial({ color: 0x2d2420, roughness: 0.95 });
+                const box = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.06, 0.12), boxMat);
+                box.position.y = 0.03;
+                const striker = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.04, 0.015), stripMat);
+                striker.position.set(0, 0.03, 0.062);
+                g.position.set(pt.x, pt.y >= 0.78 ? pt.y - 0.02 : 0.03, pt.z);
+                g.add(box, striker);
+              } else if (pt.id.startsWith('tr') || label.includes('أثر')) {
+                // Grounded muddy footprint pair (no glowing sphere)
+                const mudMat = new THREE.MeshStandardMaterial({
+                  color: 0x1e1812,
+                  emissive: 0x16120c,
+                  emissiveIntensity: 0.2,
+                  roughness: 0.98,
+                });
+                const printGeo = new THREE.CylinderGeometry(0.09, 0.11, 0.018, 8);
+                const leftPrint = new THREE.Mesh(printGeo, mudMat);
+                leftPrint.scale.set(0.8, 1, 1.8);
+                leftPrint.position.set(-0.14, 0.012, 0.08);
+                const rightPrint = new THREE.Mesh(printGeo, mudMat);
+                rightPrint.scale.set(0.8, 1, 1.8);
+                rightPrint.position.set(0.14, 0.012, -0.08);
+                g.position.set(pt.x, 0, pt.z);
+                g.rotation.y = 0.25;
+                g.add(leftPrint, rightPrint);
+              } else if (pt.id.startsWith('bk') || label.includes('كتاب')) {
+                const coverMat = new THREE.MeshStandardMaterial({ color: 0x4b2a22, roughness: 0.85 });
+                const pagesMat = new THREE.MeshStandardMaterial({ color: 0xd9cdb4, roughness: 0.95 });
+                const cover = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.07, 0.36), coverMat);
+                cover.position.y = 0.035;
+                const pages = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.055, 0.33), pagesMat);
+                pages.position.set(0.015, 0.035, 0);
+                g.position.set(pt.x, pt.y, pt.z);
+                g.rotation.y = 0.4;
+                g.add(cover, pages);
+              } else if (pt.id.startsWith('b') && label.includes('زرار')) {
+                const plateMat = new THREE.MeshStandardMaterial({ color: 0x3f3c37, roughness: 0.6, metalness: 0.5 });
+                const btnMat = new THREE.MeshStandardMaterial({ color: 0xb68d40, roughness: 0.35, metalness: 0.8 });
+                const plate = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 0.05), plateMat);
+                const btn = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.06, 10), btnMat);
+                btn.rotation.x = Math.PI / 2;
+                btn.position.z = 0.035;
+                g.position.set(pt.x, pt.y, pt.z);
+                g.add(plate, btn);
+              } else {
+                // Antique brass key fallback (no glowing blue ball)
+                const keyMat = new THREE.MeshStandardMaterial({
+                  color: 0xb68d40,
+                  emissive: 0x3a2a0b,
+                  emissiveIntensity: 0.35,
+                  roughness: 0.35,
+                  metalness: 0.85,
+                });
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.02, 7, 14), keyMat);
+                ring.rotation.x = Math.PI / 2;
+                ring.position.set(-0.07, 0.02, 0);
+                const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.026, 0.04), keyMat);
+                shaft.position.set(0.09, 0.02, 0);
+                const teeth = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.026, 0.085), keyMat);
+                teeth.position.set(0.16, 0.02, 0.04);
+                g.position.set(pt.x, Math.max(0.04, pt.y), pt.z);
+                g.add(ring, shaft, teeth);
+              }
+              house.extras.group.add(g);
+              house.extras.partMeshes.set(pkey, { puzzleId: pz.id, partId: pt.id, mesh: g });
             }
             const pr = house.extras.partMeshes.get(pkey)!;
             pr.mesh.visible = !pz.solved && !pt.active;
@@ -1340,17 +1661,81 @@ export function HorrorViewport({
         }
       }
 
+      // Cemetery gate key halves (grounded aged-brass/iron broken key resting on the dirt)
+      if (state.gate) {
+        const activeGateIds = new Set(state.gate.parts.map((p) => p.id));
+        for (const existingId of Array.from(house.extras.gatePartMeshes.keys())) {
+          if (!activeGateIds.has(existingId)) {
+            const old = house.extras.gatePartMeshes.get(existingId);
+            if (old) house.extras.group.remove(old);
+            house.extras.gatePartMeshes.delete(existingId);
+          }
+        }
+        for (const pt of state.gate.parts) {
+          if (!house.extras.gatePartMeshes.has(pt.id)) {
+            const kg = new THREE.Group();
+            kg.position.set(pt.x, 0.055, pt.z);
+            kg.rotation.y = pt.id.includes('west') ? 0.55 : -0.7;
+
+            const metalMat = new THREE.MeshStandardMaterial({
+              color: 0xb68d40,
+              emissive: 0x3b2a0c,
+              emissiveIntensity: 0.45,
+              roughness: 0.38,
+              metalness: 0.82,
+            });
+            // Broken key half resting on a small cloth rag so it reads cleanly under flashlight
+            const clothMat = new THREE.MeshStandardMaterial({
+              color: 0x6b655c,
+              roughness: 0.95,
+              metalness: 0.02,
+            });
+            const rag = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.015, 0.28), clothMat);
+            rag.position.y = -0.04;
+            const ring = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.026, 7, 14), metalMat);
+            ring.rotation.x = Math.PI / 2;
+            ring.position.set(-0.08, 0.0, 0);
+            const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.032, 0.055), metalMat);
+            shaft.position.set(0.1, 0.0, 0);
+            const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.032, 0.095), metalMat);
+            tooth.position.set(0.16, 0.0, 0.05);
+            kg.add(rag, ring, shaft, tooth);
+            house.extras.group.add(kg);
+            house.extras.gatePartMeshes.set(pt.id, kg);
+          }
+          const mesh = house.extras.gatePartMeshes.get(pt.id)!;
+          mesh.visible = !pt.collected;
+        }
+      } else if (house.extras.gatePartMeshes.size > 0) {
+        for (const [gid, old] of house.extras.gatePartMeshes.entries()) {
+          house.extras.group.remove(old);
+          house.extras.gatePartMeshes.delete(gid);
+        }
+      }
+
+      // Extended forest mission visuals (lanterns, grave note, matches, candle, safe, window code, rocker, wolves, bell-man)
+      if (house.extras.forest && state.forestMission) {
+        house.extras.forest.syncMission(state.forestMission, elapsed, state.exitUnlocked);
+      }
+
       // 2. Drift dust particles
       house.dustPoints.rotation.y = elapsed * 0.012;
       house.dustPoints.position.y = Math.sin(elapsed * 0.35) * 0.08;
 
-      // 3. Smooth interactive doors
+      // 3. Smooth interactive doors (and double-wing cemetery gate)
       for (const [doorId, rig] of house.doors.entries()) {
         const isOpen = Boolean(state.doors[doorId]);
-        const openAngle = Math.PI * 0.49 * rig.def.swingDir * rig.def.hingeSide;
-        rig.targetAngle = isOpen ? openAngle : 0;
-        rig.currentAngle = THREE.MathUtils.damp(rig.currentAngle, rig.targetAngle, 8.5, dt);
-        rig.pivot.rotation.y = rig.currentAngle;
+        if (rig.secondPivot) {
+          rig.targetAngle = isOpen ? Math.PI * 0.48 : 0;
+          rig.currentAngle = THREE.MathUtils.damp(rig.currentAngle, rig.targetAngle, 2.2, dt);
+          rig.pivot.rotation.y = rig.currentAngle;
+          rig.secondPivot.rotation.y = -rig.currentAngle;
+        } else {
+          const openAngle = Math.PI * 0.49 * rig.def.swingDir * rig.def.hingeSide;
+          rig.targetAngle = isOpen ? openAngle : 0;
+          rig.currentAngle = THREE.MathUtils.damp(rig.currentAngle, rig.targetAngle, 8.5, dt);
+          rig.pivot.rotation.y = rig.currentAngle;
+        }
       }
 
       for (const [wid, wrig] of house.wardrobes.entries()) {
@@ -1471,7 +1856,8 @@ export function HorrorViewport({
             }
             kin.x = THREE.MathUtils.damp(kin.x, inside.x, 14, dt);
             kin.z = THREE.MathUtils.damp(kin.z, inside.z, 14, dt);
-            kin.y = THREE.MathUtils.damp(kin.y, 0, 14, dt);
+            const wFloorY = activeMap.id === 'house' ? getHouseFloorY(w.floor ?? 0) : 0;
+            kin.y = THREE.MathUtils.damp(kin.y, wFloorY, 14, dt);
             kin.vx = 0;
             kin.vy = 0;
             kin.vz = 0;
@@ -1635,9 +2021,9 @@ export function HorrorViewport({
               lastLocalStepCycle = stepCycle;
               soundEngine.playFootstep(
                 renderX,
-                0.05,
+                renderY + 0.05,
                 renderZ,
-                getFloorTypeForMap(activeMap, renderX, renderZ),
+                getFloorTypeForMap(activeMap, renderX, renderZ, renderY),
                 kin.sprinting,
                 true,
               );
@@ -1659,7 +2045,7 @@ export function HorrorViewport({
 
         // Directly follow sub-frame interpolated position + decayed reconciliation offset (crisp, zero lag!)
         camX = renderX + errX;
-        camY = (isHiding ? 1.56 : PLAYER_EYE_HEIGHT + renderY + errY) + landingDip;
+        camY = (isHiding ? 1.56 + renderY : PLAYER_EYE_HEIGHT + renderY + errY) + landingDip;
         camZ = renderZ + errZ;
 
         const bobY = isHiding ? 0 : Math.sin(bobTime) * 0.038 * bobWeight;
@@ -1691,8 +2077,8 @@ export function HorrorViewport({
           localYaw += dt * 5.2 * (slipSpinTimer / 0.85);
         }
 
-        // Dynamic reverb zone update (stronger echo in corridors)
-        const nextZone = getReverbZoneForMap(activeMap, camX, camZ);
+        // Dynamic reverb zone update (stronger echo in corridors, outdoor on rooftop)
+        const nextZone = getReverbZoneForMap(activeMap, camX, camZ, renderY);
         if (nextZone !== lastReverbZone) {
           lastReverbZone = nextZone;
           soundEngine.setReverbZone(nextZone);
@@ -1983,9 +2369,9 @@ export function HorrorViewport({
             entry.lastStepHalfCycle = halfCycle;
             soundEngine.playFootstep(
               entry.x,
-              0.05,
+              entry.y + 0.05,
               entry.z,
-              getFloorTypeForMap(activeMap, entry.x, entry.z),
+              getFloorTypeForMap(activeMap, entry.x, entry.z, entry.y),
               p.sprinting,
               false,
             );
@@ -2027,27 +2413,53 @@ export function HorrorViewport({
         _camForward.set(0, 0, -1).applyEuler(camera.rotation);
         const fx = camera.position.x + _camForward.x * 0.92;
         const fz = camera.position.z + _camForward.z * 0.92;
-        crawler.root.position.set(fx, -0.35, fz);
+        crawler.root.position.set(fx, camera.position.y - PLAYER_EYE_HEIGHT - 0.35, fz);
         crawler.root.rotation.y = Math.atan2(camera.position.x - fx, camera.position.z - fz);
         crawler.update(dt, elapsed, 'catching', 0, true);
       } else if (state.phase === 'exploring' && mState && mState.active) {
         crawler.root.visible = true;
-        if (!crawlerInitialized || Math.hypot(mState.x - crawlerX, mState.z - crawlerZ) > 3.5) {
+        const targetMY = mState.y ?? 0;
+        if (!crawlerInitialized || Math.hypot(mState.x - crawlerX, targetMY - crawlerY, mState.z - crawlerZ) > 3.5) {
           crawlerX = mState.x;
+          crawlerY = targetMY;
           crawlerZ = mState.z;
           crawlerYaw = mState.yaw;
           crawlerInitialized = true;
         } else {
           crawlerX = THREE.MathUtils.damp(crawlerX, mState.x, 14, dt);
+          crawlerY = THREE.MathUtils.damp(crawlerY, targetMY, 14, dt);
           crawlerZ = THREE.MathUtils.damp(crawlerZ, mState.z, 14, dt);
           crawlerYaw += angleDiff(mState.yaw, crawlerYaw) * Math.min(1, dt * 12);
         }
-        crawler.root.position.set(crawlerX, 0, crawlerZ);
+        crawler.root.position.set(crawlerX, crawlerY, crawlerZ);
         crawler.root.rotation.y = crawlerYaw;
         crawler.update(dt, elapsed, mState.state, mState.speed, false);
       } else {
         crawler.root.visible = false;
         crawlerInitialized = false;
+      }
+
+      const exState = state.extraMonster;
+      if (state.phase === 'exploring' && exState && exState.active && activeMap.id === 'house') {
+        behindYou.root.visible = true;
+        if (!byInit) {
+          byX = exState.x;
+          byY = exState.y;
+          byZ = exState.z;
+          byYaw = exState.yaw;
+          byInit = true;
+        } else {
+          byX = THREE.MathUtils.damp(byX, exState.x, 12, dt);
+          byY = THREE.MathUtils.damp(byY, exState.y, 12, dt);
+          byZ = THREE.MathUtils.damp(byZ, exState.z, 12, dt);
+          byYaw += angleDiff(exState.yaw, byYaw) * Math.min(1, dt * 10);
+        }
+        behindYou.root.position.set(byX, byY, byZ);
+        behindYou.root.rotation.y = byYaw;
+        behindYou.update(elapsed, exState.watched, exState.phase);
+      } else {
+        behindYou.root.visible = false;
+        byInit = false;
       }
 
       renderer.render(scene, camera);
@@ -2108,6 +2520,8 @@ export function HorrorViewport({
 
       scene.remove(crawler.root);
       crawler.dispose();
+      scene.remove(behindYou.root);
+      behindYou.dispose();
       house.dispose();
       textures.dispose();
       renderer.dispose();

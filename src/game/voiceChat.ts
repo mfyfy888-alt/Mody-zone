@@ -1,4 +1,5 @@
 import type { ClientMessage, PlayerSnapshot, RtcIceCandidate, RtcSessionDesc } from '../shared/protocol';
+import { getHouseFloorIndex } from '../shared/houseFloors';
 
 export type VoicePeerState = 'connecting' | 'connected' | 'failed';
 
@@ -647,6 +648,13 @@ export class VoiceChatManager {
           } else {
             const t = 1 - (dist - FULL_VOL_DIST) / (MAX_HEAR_DIST - FULL_VOL_DIST);
             vol = Math.max(0, Math.min(1, t * t));
+          }
+          // Muffle/attenuate voice chat across floors in multi-floor maps
+          const vertDiff = Math.abs((me.y ?? 0) - (other.y ?? 0));
+          if (vertDiff >= 2.0) {
+            const floorDiff = Math.abs(getHouseFloorIndex(me.y ?? 0) - getHouseFloorIndex(other.y ?? 0));
+            const floorMul = floorDiff <= 0 ? 1 : floorDiff === 1 ? 0.36 : 0.1;
+            vol *= floorMul;
           }
         }
       }

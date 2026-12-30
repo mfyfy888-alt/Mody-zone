@@ -16,11 +16,29 @@ import {
   type FurnitureDef,
   type WardrobeDef,
 } from '../shared/houseMap';
+import {
+  HOUSE_FLOOR_HEIGHT,
+  HOUSE_FLOOR_LABELS_AR,
+  HOUSE_NUM_FLOORS,
+  HOUSE_STAIRS,
+  UPPER_DOOR_HEADERS,
+  UPPER_DOOR_HEIGHT,
+  UPPER_DOORS,
+  UPPER_FURNITURE,
+  UPPER_SCONCES,
+  UPPER_WALL_HEIGHT,
+  UPPER_WALLS,
+  UPPER_WARDROBES,
+  getHouseFloorY,
+  getStairCutoutForFloor,
+  type StairFlightDef,
+} from '../shared/houseFloors';
 import type { HouseTextures } from './textures';
 
 export interface DoorRig {
   def: DoorDef;
   pivot: THREE.Group;
+  secondPivot?: THREE.Group;
   targetAngle: number;
   currentAngle: number;
 }
@@ -45,6 +63,7 @@ export interface SconceRig {
 
 export interface BuiltHouse {
   group: THREE.Group;
+  floorGroups?: THREE.Group[];
   doors: Map<string, DoorRig>;
   wardrobes: Map<string, WardrobeRig>;
   sconces: SconceRig[];
@@ -59,6 +78,13 @@ export function buildAbandonedHouse(
 ): BuiltHouse {
   const lowPerf = isSoftwareGl || isMobile;
   const group = new THREE.Group();
+  const floorGroups: THREE.Group[] = [];
+  for (let i = 0; i < HOUSE_NUM_FLOORS; i++) {
+    const fg = new THREE.Group();
+    floorGroups.push(fg);
+    group.add(fg);
+  }
+  const g0 = floorGroups[0];
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
   const ownedTextures: THREE.Texture[] = [];
@@ -154,7 +180,7 @@ export function buildAbandonedHouse(
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.set((r.minX + r.maxX) / 2, 0, (r.minZ + r.maxZ) / 2);
     mesh.receiveShadow = !lowPerf;
-    group.add(mesh);
+    g0.add(mesh);
   }
 
   // Foyer vintage rug (slightly offset above floor to prevent Z-fighting)
@@ -173,7 +199,7 @@ export function buildAbandonedHouse(
   rugMesh.rotation.x = -Math.PI / 2;
   rugMesh.position.set(0, 0.022, 6.8);
   rugMesh.receiveShadow = !lowPerf;
-  group.add(rugMesh);
+  g0.add(rugMesh);
 
   // 2. Ceiling
   const ceilGeo = trackGeo(new THREE.PlaneGeometry(HOUSE_HALF_W * 2 + 1, HOUSE_HALF_D * 2 + 1));
@@ -187,67 +213,88 @@ export function buildAbandonedHouse(
   const ceilMesh = new THREE.Mesh(ceilGeo, ceilMat);
   ceilMesh.rotation.x = Math.PI / 2;
   ceilMesh.position.set(0, WALL_HEIGHT, 0);
-  group.add(ceilMesh);
+  g0.add(ceilMesh);
 
-  // Exposed wooden ceiling beams across central corridor & foyer for architectural scale
+  // Exposed wooden ceiling beams across central corridor & foyer (InstancedMesh)
   const beamGeo = trackGeo(new THREE.BoxGeometry(0.28, 0.26, 4.0));
-  for (let bx = -14; bx <= 14; bx += 4) {
-    const beam = new THREE.Mesh(beamGeo, trimMat);
-    beam.position.set(bx, WALL_HEIGHT - 0.13, -2);
-    group.add(beam);
+  const centralBeamXs: number[] = [];
+  for (let bx = -14; bx <= 14; bx += 4) centralBeamXs.push(bx);
+  const centralBeams = new THREE.InstancedMesh(beamGeo, trimMat, centralBeamXs.length);
+  const tmpM = new THREE.Matrix4();
+  const tmpPos = new THREE.Vector3();
+  const tmpQuat = new THREE.Quaternion();
+  const tmpEuler = new THREE.Euler();
+  const tmpScale = new THREE.Vector3();
+  for (let i = 0; i < centralBeamXs.length; i++) {
+    tmpM.makeTranslation(centralBeamXs[i], WALL_HEIGHT - 0.13, -2);
+    centralBeams.setMatrixAt(i, tmpM);
   }
+  centralBeams.instanceMatrix.needsUpdate = true;
+  g0.add(centralBeams);
+
   const foyerBeamGeo = trackGeo(new THREE.BoxGeometry(12.0, 0.24, 0.26));
-  for (let bz = 2; bz <= 12; bz += 3.5) {
-    const beam = new THREE.Mesh(foyerBeamGeo, trimMat);
-    beam.position.set(0, WALL_HEIGHT - 0.12, bz);
-    group.add(beam);
+  const foyerBeamZs: number[] = [];
+  for (let bz = 2; bz <= 12; bz += 3.5) foyerBeamZs.push(bz);
+  const foyerBeams = new THREE.InstancedMesh(foyerBeamGeo, trimMat, foyerBeamZs.length);
+  for (let i = 0; i < foyerBeamZs.length; i++) {
+    tmpM.makeTranslation(0, WALL_HEIGHT - 0.12, foyerBeamZs[i]);
+    foyerBeams.setMatrixAt(i, tmpM);
   }
+  foyerBeams.instanceMatrix.needsUpdate = true;
+  g0.add(foyerBeams);
 
-  // 3. Walls with per-segment UV scaled plaster texture
-  const makeWallMesh = (len: number, height: number, thick: number): THREE.Mesh => {
-    const wallTex = textures.plasterWall.clone();
-    wallTex.needsUpdate = true;
-    wallTex.repeat.set(Math.max(1, len / 3.2), 1);
-    const bumpTex = textures.plasterWallBump.clone();
-    bumpTex.needsUpdate = true;
-    bumpTex.repeat.set(Math.max(1, len / 3.2), 1);
-    const mat = trackMat(
-      new THREE.MeshStandardMaterial({
-        map: wallTex,
-        bumpMap: bumpTex,
-        bumpScale: 0.025,
-        roughness: 0.88,
-        metalness: 0.02,
-      }),
-    );
-    const geo = trackGeo(new THREE.BoxGeometry(len, height, thick));
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.receiveShadow = !lowPerf;
-    mesh.castShadow = false;
-    return mesh;
-  };
+  // 3. Walls sharing a single plaster material & texture pair (UVs scaled per segment)
+  const sharedWallMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.plasterWall,
+      bumpMap: textures.plasterWallBump,
+      bumpScale: 0.025,
+      roughness: 0.88,
+      metalness: 0.02,
+    }),
+  );
 
+  const crownMatrices: THREE.Matrix4[] = [];
   for (const w of WALLS) {
     const dx = w.x2 - w.x1;
     const dz = w.z2 - w.z1;
     const len = Math.hypot(dx, dz);
     const cx = (w.x1 + w.x2) / 2;
     const cz = (w.z1 + w.z2) / 2;
-    const mesh = makeWallMesh(len, w.height, w.thickness);
-    mesh.position.set(cx, w.height / 2, cz);
-    if (Math.abs(dz) > Math.abs(dx)) {
-      mesh.rotation.y = Math.PI / 2;
-    }
-    group.add(mesh);
+    const vertical = Math.abs(dz) > Math.abs(dx);
+    const repeatX = Math.max(1, len / 3.2);
 
-    // Upper crown molding trim
-    const crownGeo = trackGeo(new THREE.BoxGeometry(len, 0.14, w.thickness + 0.08));
-    const crown = new THREE.Mesh(crownGeo, trimMat);
-    crown.position.set(cx, w.height - 0.07, cz);
-    if (Math.abs(dz) > Math.abs(dx)) {
-      crown.rotation.y = Math.PI / 2;
+    const geo = trackGeo(new THREE.BoxGeometry(len, w.height, w.thickness));
+    const uv = geo.attributes.uv;
+    const norm = geo.attributes.normal;
+    for (let i = 0; i < uv.count; i++) {
+      if (Math.abs(norm.getZ(i)) > 0.5) {
+        uv.setX(i, uv.getX(i) * repeatX);
+      }
     }
-    group.add(crown);
+    const mesh = new THREE.Mesh(geo, sharedWallMat);
+    mesh.position.set(cx, w.height / 2, cz);
+    if (vertical) mesh.rotation.y = Math.PI / 2;
+    mesh.receiveShadow = !lowPerf;
+    mesh.castShadow = false;
+    g0.add(mesh);
+
+    // Queue upper crown molding trim for single InstancedMesh draw call
+    tmpPos.set(cx, w.height - 0.07, cz);
+    tmpEuler.set(0, vertical ? Math.PI / 2 : 0, 0);
+    tmpQuat.setFromEuler(tmpEuler);
+    tmpScale.set(len, 0.14, w.thickness + 0.08);
+    crownMatrices.push(new THREE.Matrix4().compose(tmpPos, tmpQuat, tmpScale));
+  }
+  if (crownMatrices.length > 0) {
+    const crownMesh = new THREE.InstancedMesh(
+      trackGeo(new THREE.BoxGeometry(1, 1, 1)),
+      trimMat,
+      crownMatrices.length,
+    );
+    for (let i = 0; i < crownMatrices.length; i++) crownMesh.setMatrixAt(i, crownMatrices[i]);
+    crownMesh.instanceMatrix.needsUpdate = true;
+    g0.add(crownMesh);
   }
 
   // Door headers & archway lintels
@@ -269,7 +316,7 @@ export function buildAbandonedHouse(
     if (Math.abs(dz) > Math.abs(dx)) {
       mesh.rotation.y = Math.PI / 2;
     }
-    group.add(mesh);
+    g0.add(mesh);
   }
 
   // Wide Foyer-to-Corridor archway wooden pillars
@@ -278,11 +325,11 @@ export function buildAbandonedHouse(
   for (const px of [-1.5, 1.5]) {
     const post = new THREE.Mesh(archPostGeo, trimMat);
     post.position.set(px, 2.75 / 2, 0);
-    group.add(post);
+    g0.add(post);
   }
   const archLintel = new THREE.Mesh(archLintelGeo, trimMat);
   archLintel.position.set(0, 2.75, 0);
-  group.add(archLintel);
+  g0.add(archLintel);
 
   // 4. Interactive Hinged Wooden Doors
   const doors = new Map<string, DoorRig>();
@@ -332,7 +379,7 @@ export function buildAbandonedHouse(
 
     pivot.add(leaf, plateF, knobF, plateB, knobB);
     frameGroup.add(pivot);
-    group.add(frameGroup);
+    g0.add(frameGroup);
 
     doors.set(d.id, {
       def: d,
@@ -403,7 +450,7 @@ export function buildAbandonedHouse(
     signMesh,
     exitLight,
   );
-  group.add(exitGroup);
+  g0.add(exitGroup);
 
   // 6. Hiding Wardrobes (7 interactive slatted cabinets)
   const wardrobes = new Map<string, WardrobeRig>();
@@ -456,7 +503,7 @@ export function buildAbandonedHouse(
     rightPivot.add(rightMesh, rightKnob);
 
     wg.add(back, sideL, sideR, top, base, leftPivot, rightPivot);
-    group.add(wg);
+    g0.add(wg);
 
     wardrobes.set(w.id, {
       def: w,
@@ -469,13 +516,21 @@ export function buildAbandonedHouse(
     });
   }
 
-  // 7. Composite Procedural Furniture
-  const addFurniture = (f: FurnitureDef) => {
-    const fg = new THREE.Group();
-    fg.position.set(f.x, 0, f.z);
-    fg.rotation.y = f.rotationY;
+  // 7. Composite Procedural Furniture (books batched into a single InstancedMesh)
+  const bookPalette = [0x4a2926, 0x2a3b33, 0x3b3525, 0x293242, 0x524234];
+  const bookMatrices: THREE.Matrix4[] = [];
+  const bookColors: THREE.Color[] = [];
 
-    const legGeo = trackGeo(new THREE.BoxGeometry(0.09, 0.72, 0.09));
+  const addFurniture = (
+    f: FurnitureDef,
+    targetGroup: THREE.Group,
+    baseY: number,
+    outBookMatrices: THREE.Matrix4[],
+    outBookColors: THREE.Color[],
+  ) => {
+    const fg = new THREE.Group();
+    fg.position.set(f.x, baseY, f.z);
+    fg.rotation.y = f.rotationY;
 
     switch (f.kind) {
       case 'bed': {
@@ -514,8 +569,11 @@ export function buildAbandonedHouse(
         sideR.position.set(f.w / 2 - 0.04, f.h / 2, 0);
         fg.add(back, sideL, sideR);
 
-        const bookPalette = [0x4a2926, 0x2a3b33, 0x3b3525, 0x293242, 0x524234];
         const shelfGeo = trackGeo(new THREE.BoxGeometry(f.w - 0.12, 0.06, f.d - 0.05));
+        const fQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, f.rotationY, 0));
+        const localPos = new THREE.Vector3();
+        const localQuat = new THREE.Quaternion();
+        const localEuler = new THREE.Euler();
         for (let s = 0; s < 5; s++) {
           const sy = 0.14 + s * 0.55;
           const shelf = new THREE.Mesh(shelfGeo, agedWoodMat);
@@ -525,16 +583,16 @@ export function buildAbandonedHouse(
             for (let b = 0; b < 5; b++) {
               const bh = 0.28 + ((s * 7 + b * 3) % 4) * 0.04;
               const bw = 0.08 + ((b + s) % 3) * 0.025;
-              const bMat = trackMat(
-                new THREE.MeshStandardMaterial({
-                  color: bookPalette[(s + b) % bookPalette.length],
-                  roughness: 0.9,
-                }),
-              );
-              const book = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(bw, bh, 0.28)), bMat);
-              book.position.set(-f.w / 2 + 0.25 + b * 0.34, sy + 0.03 + bh / 2, 0.05);
-              if (b === 3 && s === 1) book.rotation.z = 0.22;
-              fg.add(book);
+              localPos.set(-f.w / 2 + 0.25 + b * 0.34, sy + 0.03 + bh / 2, 0.05);
+              localPos.applyQuaternion(fQuat);
+              localPos.x += f.x;
+              localPos.y += baseY;
+              localPos.z += f.z;
+              localEuler.set(0, 0, b === 3 && s === 1 ? 0.22 : 0);
+              localQuat.copy(fQuat).multiply(tmpQuat.setFromEuler(localEuler));
+              tmpScale.set(bw, bh, 0.28);
+              outBookMatrices.push(new THREE.Matrix4().compose(localPos, localQuat, tmpScale));
+              outBookColors.push(new THREE.Color(bookPalette[(s + b) % bookPalette.length]));
             }
           }
         }
@@ -718,17 +776,28 @@ export function buildAbandonedHouse(
         const knob = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.028, 8, 8)), brassMat);
         knob.position.set(0, f.h * 0.55, f.d / 2 + 0.03);
         fg.add(body, top, knob);
-        // keep unused ref clean
-        legGeo.dispose();
         break;
       }
     }
 
-    group.add(fg);
+    targetGroup.add(fg);
   };
 
   for (const f of FURNITURE) {
-    addFurniture(f);
+    addFurniture(f, g0, 0, bookMatrices, bookColors);
+  }
+
+  if (bookMatrices.length > 0) {
+    const bookGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+    const bookMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }));
+    const booksMesh = new THREE.InstancedMesh(bookGeo, bookMat, bookMatrices.length);
+    for (let i = 0; i < bookMatrices.length; i++) {
+      booksMesh.setMatrixAt(i, bookMatrices[i]);
+      booksMesh.setColorAt(i, bookColors[i]);
+    }
+    booksMesh.instanceMatrix.needsUpdate = true;
+    if (booksMesh.instanceColor) booksMesh.instanceColor.needsUpdate = true;
+    g0.add(booksMesh);
   }
 
   // Subtle decorative framed paintings on key walls
@@ -752,7 +821,7 @@ export function buildAbandonedHouse(
     art.position.z = 0.035;
     pg.add(frame, art);
     pg.rotation.z = p.x < 0 ? -0.04 : 0.03; // Slightly crooked abandoned look
-    group.add(pg);
+    g0.add(pg);
   }
 
   // 7b. Framed Portrait of Friend on North Foyer Wall (eye level, exact cropped aspect ratio)
@@ -866,7 +935,7 @@ export function buildAbandonedHouse(
     lampStrip,
     pictureLight,
   );
-  group.add(portraitGroup);
+  g0.add(portraitGroup);
 
   // 8. Dim Flickering Wall Sconces
   const sconces: SconceRig[] = [];
@@ -900,7 +969,7 @@ export function buildAbandonedHouse(
     const light = new THREE.PointLight(sc.color, sc.intensity, sc.distance, 1.85);
     light.position.set(0, 0.08, 0.42);
     sg.add(plate, arm, bulb, light);
-    group.add(sg);
+    g0.add(sg);
 
     sconces.push({
       light,
@@ -910,6 +979,418 @@ export function buildAbandonedHouse(
       phase: idx * 2.17,
     });
   });
+
+  // ============================================================
+  // 9b. Multi-floor Stair Flights (InstancedMesh treads) & Upper Floors 1..3
+  // ============================================================
+  const makeFloorPlaque = (label: string): THREE.Mesh => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#1b1410';
+    ctx.fillRect(0, 0, 256, 64);
+    ctx.strokeStyle = '#a68249';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(4, 4, 248, 56);
+    ctx.fillStyle = '#f3e7cf';
+    ctx.font = 'bold 26px Tajawal, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 128, 33);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    ownedTextures.push(tex);
+    const mat = trackMat(
+      new THREE.MeshStandardMaterial({
+        map: tex,
+        emissive: new THREE.Color(0x3a2a14),
+        emissiveMap: tex,
+        emissiveIntensity: 0.45,
+        roughness: 0.65,
+      }),
+    );
+    return new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.15, 0.3, 0.05)), mat);
+  };
+
+  const addStairFlight = (parent: THREE.Group, f: StairFlightDef) => {
+    const stairGroup = new THREE.Group();
+    const width = f.maxX - f.minX;
+    const cx = (f.minX + f.maxX) / 2;
+    const run = f.zBottom - f.zTop;
+    const rise = f.yTop - f.yBottom;
+    const steps = 16;
+    const treadD = run / steps;
+    const stepH = rise / steps;
+
+    // 16 instanced wooden steps
+    const stepGeo = trackGeo(new THREE.BoxGeometry(width, stepH, treadD + 0.04));
+    const stepMesh = new THREE.InstancedMesh(stepGeo, agedWoodMat, steps);
+    for (let i = 0; i < steps; i++) {
+      const sy = f.yBottom + (i + 0.5) * stepH;
+      const sz = f.zBottom - (i + 0.5) * treadD;
+      tmpM.makeTranslation(cx, sy, sz);
+      stepMesh.setMatrixAt(i, tmpM);
+    }
+    stepMesh.instanceMatrix.needsUpdate = true;
+    stepMesh.receiveShadow = !lowPerf;
+    stairGroup.add(stepMesh);
+
+    // Side sloped stringer beams + handrails
+    const slopeLen = Math.hypot(run, rise);
+    const slopeAngle = Math.atan2(rise, run);
+    const stringerGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.28, slopeLen + 0.2));
+    const railGeo = trackGeo(new THREE.BoxGeometry(0.09, 0.07, slopeLen + 0.2));
+    const postGeo = trackGeo(new THREE.BoxGeometry(0.09, 1.05, 0.09));
+
+    for (const sx of [f.minX - 0.04, f.maxX + 0.04]) {
+      const str = new THREE.Mesh(stringerGeo, darkWoodMat);
+      str.position.set(sx, (f.yBottom + f.yTop) / 2 - 0.08, (f.zBottom + f.zTop) / 2);
+      str.rotation.x = slopeAngle;
+      stairGroup.add(str);
+
+      const rail = new THREE.Mesh(railGeo, trimMat);
+      rail.position.set(sx, (f.yBottom + f.yTop) / 2 + 0.95, (f.zBottom + f.zTop) / 2);
+      rail.rotation.x = slopeAngle;
+      stairGroup.add(rail);
+
+      for (let p = 0; p <= 4; p++) {
+        const t = p / 4;
+        const post = new THREE.Mesh(postGeo, trimMat);
+        post.position.set(
+          sx,
+          f.yBottom + t * rise + 0.48,
+          f.zBottom - t * run,
+        );
+        stairGroup.add(post);
+      }
+    }
+
+    // Subtle brass threshold strip at entry & exit so players spot stairs in dim light
+    const stripGeo = trackGeo(new THREE.BoxGeometry(width * 0.9, 0.025, 0.14));
+    const entryStrip = new THREE.Mesh(stripGeo, brassMat);
+    entryStrip.position.set(cx, f.yBottom + 0.015, f.zBottom + 0.08);
+    const exitStrip = new THREE.Mesh(stripGeo, brassMat);
+    exitStrip.position.set(cx, f.yTop + 0.015, f.zTop - 0.08);
+    stairGroup.add(entryStrip, exitStrip);
+
+    // North-end under-stair spandrel rail marker on fromFloor
+    const spandrel = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width + 0.16, 1.0, 0.12)),
+      darkWoodMat,
+    );
+    spandrel.position.set(cx, f.yBottom + 0.5, f.zTop - 0.06);
+    stairGroup.add(spandrel);
+
+    parent.add(stairGroup);
+  };
+
+  // Attach ascending flight 0 -> 1 onto Ground Floor group
+  const flight01 = HOUSE_STAIRS.find((f) => f.fromFloor === 0);
+  if (flight01) addStairFlight(g0, flight01);
+
+  const plaque0 = makeFloorPlaque(HOUSE_FLOOR_LABELS_AR[0]);
+  plaque0.position.set(5.79, 2.2, 8.6);
+  plaque0.rotation.y = -Math.PI / 2;
+  g0.add(plaque0);
+
+  const addFloorSlabRect = (
+    parent: THREE.Group,
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    y: number,
+    mat: THREE.Material,
+  ) => {
+    const rw = maxX - minX;
+    const rd = maxZ - minZ;
+    if (rw <= 0.05 || rd <= 0.05) return;
+    const geo = trackGeo(new THREE.BoxGeometry(rw, 0.2, rd));
+    const uv = geo.attributes.uv;
+    const norm = geo.attributes.normal;
+    for (let i = 0; i < uv.count; i++) {
+      if (Math.abs(norm.getY(i)) > 0.5) {
+        uv.setXY(i, uv.getX(i) * rw * 0.12, uv.getY(i) * rd * 0.12);
+      }
+    }
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set((minX + maxX) / 2, y - 0.1, (minZ + maxZ) / 2);
+    mesh.receiveShadow = !lowPerf;
+    parent.add(mesh);
+  };
+
+  const railMat = trimMat;
+  for (let floorIdx = 1; floorIdx < HOUSE_NUM_FLOORS; floorIdx++) {
+    const fg = floorGroups[floorIdx];
+    const baseY = getHouseFloorY(floorIdx);
+    const slabMat = floorIdx === 3 ? agedWoodMat : woodFloorMat;
+    const cutout = getStairCutoutForFloor(floorIdx);
+
+    if (cutout) {
+      addFloorSlabRect(fg, -HOUSE_HALF_W, cutout.minX, -HOUSE_HALF_D, HOUSE_HALF_D, baseY, slabMat);
+      addFloorSlabRect(fg, cutout.maxX, HOUSE_HALF_W, -HOUSE_HALF_D, HOUSE_HALF_D, baseY, slabMat);
+      addFloorSlabRect(fg, cutout.minX, cutout.maxX, -HOUSE_HALF_D, cutout.minZ, baseY, slabMat);
+      addFloorSlabRect(fg, cutout.minX, cutout.maxX, cutout.maxZ, HOUSE_HALF_D, baseY, slabMat);
+
+      // Guardrails around stairwell cutout on E, W, and S (North edge open to walk down)
+      const cutW = cutout.maxX - cutout.minX;
+      const cutD = cutout.maxZ - cutout.minZ;
+      const railH = 1.0;
+      const sideRailGeo = trackGeo(new THREE.BoxGeometry(0.1, 0.08, cutD + 0.12));
+      const southRailGeo = trackGeo(new THREE.BoxGeometry(cutW + 0.2, 0.08, 0.1));
+      const postGeo = trackGeo(new THREE.BoxGeometry(0.09, railH, 0.09));
+
+      for (const sx of [cutout.minX - 0.04, cutout.maxX + 0.04]) {
+        const sr = new THREE.Mesh(sideRailGeo, railMat);
+        sr.position.set(sx, baseY + railH, (cutout.minZ + cutout.maxZ) / 2);
+        fg.add(sr);
+        for (const pz of [cutout.minZ, (cutout.minZ + cutout.maxZ) / 2, cutout.maxZ]) {
+          const p = new THREE.Mesh(postGeo, railMat);
+          p.position.set(sx, baseY + railH / 2, pz);
+          fg.add(p);
+        }
+      }
+      const southR = new THREE.Mesh(southRailGeo, railMat);
+      southR.position.set((cutout.minX + cutout.maxX) / 2, baseY + railH, cutout.maxZ + 0.04);
+      fg.add(southR);
+      const southPost = new THREE.Mesh(postGeo, railMat);
+      southPost.position.set((cutout.minX + cutout.maxX) / 2, baseY + railH / 2, cutout.maxZ + 0.04);
+      fg.add(southPost);
+    } else {
+      addFloorSlabRect(fg, -HOUSE_HALF_W, HOUSE_HALF_W, -HOUSE_HALF_D, HOUSE_HALF_D, baseY, slabMat);
+    }
+
+    // Ceiling: full indoor ceiling on floors 1 & 2, storage-room roof only on floor 3 (open wooden rooftop!)
+    if (floorIdx < 3) {
+      const uCeil = new THREE.Mesh(
+        trackGeo(new THREE.PlaneGeometry(HOUSE_HALF_W * 2, HOUSE_HALF_D * 2)),
+        ceilMat,
+      );
+      uCeil.rotation.x = Math.PI / 2;
+      uCeil.position.set(0, baseY + UPPER_WALL_HEIGHT, 0);
+      fg.add(uCeil);
+    } else {
+      // Enclosed storage roof slab (x: -8..8, z: -14..-4)
+      const stoRoof = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(16.4, 0.24, 10.4)),
+        trimMat,
+      );
+      stoRoof.position.set(0, baseY + UPPER_WALL_HEIGHT + 0.12, -9);
+      fg.add(stoRoof);
+    }
+
+    // Upper floor walls + batched crown molding
+    const fWalls = UPPER_WALLS.filter((w) => w.floor === floorIdx);
+    const fCrowns: THREE.Matrix4[] = [];
+    for (const w of fWalls) {
+      const dx = w.x2 - w.x1;
+      const dz = w.z2 - w.z1;
+      const len = Math.hypot(dx, dz);
+      const cx = (w.x1 + w.x2) / 2;
+      const cz = (w.z1 + w.z2) / 2;
+      const vertical = Math.abs(dz) > Math.abs(dx);
+      const repeatX = Math.max(1, len / 3.2);
+      const isParapet = w.height < 2.0;
+
+      const geo = trackGeo(new THREE.BoxGeometry(len, w.height, w.thickness));
+      const uv = geo.attributes.uv;
+      const norm = geo.attributes.normal;
+      for (let i = 0; i < uv.count; i++) {
+        if (Math.abs(norm.getZ(i)) > 0.5) {
+          uv.setX(i, uv.getX(i) * repeatX);
+        }
+      }
+      const mesh = new THREE.Mesh(geo, isParapet ? agedWoodMat : sharedWallMat);
+      mesh.position.set(cx, baseY + w.height / 2, cz);
+      if (vertical) mesh.rotation.y = Math.PI / 2;
+      mesh.receiveShadow = !lowPerf;
+      fg.add(mesh);
+
+      tmpPos.set(cx, baseY + w.height - (isParapet ? -0.04 : 0.07), cz);
+      tmpEuler.set(0, vertical ? Math.PI / 2 : 0, 0);
+      tmpQuat.setFromEuler(tmpEuler);
+      tmpScale.set(len + (isParapet ? 0.1 : 0), isParapet ? 0.1 : 0.14, w.thickness + 0.08);
+      fCrowns.push(new THREE.Matrix4().compose(tmpPos, tmpQuat, tmpScale));
+    }
+    if (fCrowns.length > 0) {
+      const crownInst = new THREE.InstancedMesh(
+        trackGeo(new THREE.BoxGeometry(1, 1, 1)),
+        trimMat,
+        fCrowns.length,
+      );
+      for (let i = 0; i < fCrowns.length; i++) crownInst.setMatrixAt(i, fCrowns[i]);
+      crownInst.instanceMatrix.needsUpdate = true;
+      fg.add(crownInst);
+    }
+
+    // Upper floor door headers
+    for (const h of UPPER_DOOR_HEADERS.filter((it) => it.floor === floorIdx)) {
+      const dx = h.x2 - h.x1;
+      const dz = h.z2 - h.z1;
+      const len = Math.hypot(dx, dz) + 0.04;
+      const ht = h.topY - h.bottomY;
+      const mesh = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(len, ht, h.thickness)),
+        headerMat,
+      );
+      mesh.position.set((h.x1 + h.x2) / 2, baseY + h.bottomY + ht / 2, (h.z1 + h.z2) / 2);
+      if (Math.abs(dz) > Math.abs(dx)) mesh.rotation.y = Math.PI / 2;
+      fg.add(mesh);
+    }
+
+    // Upper floor interactive hinged doors
+    for (const d of UPPER_DOORS.filter((it) => it.floor === floorIdx)) {
+      const frameGroup = new THREE.Group();
+      frameGroup.position.set(d.x, baseY, d.z);
+      if (d.axis === 'z') frameGroup.rotation.y = Math.PI / 2;
+
+      const postL = new THREE.Mesh(framePostGeo, trimMat);
+      postL.position.set(-d.width / 2, UPPER_DOOR_HEIGHT / 2, 0);
+      const postR = new THREE.Mesh(framePostGeo, trimMat);
+      postR.position.set(d.width / 2, UPPER_DOOR_HEIGHT / 2, 0);
+      const topBar = new THREE.Mesh(frameTopGeo, trimMat);
+      topBar.position.set(0, UPPER_DOOR_HEIGHT, 0);
+      frameGroup.add(postL, postR, topBar);
+
+      const pivot = new THREE.Group();
+      pivot.position.set((d.width / 2 - 0.03) * d.hingeSide, 0, 0);
+      const leaf = new THREE.Mesh(leafGeo, doorMat);
+      const dir = -d.hingeSide;
+      leaf.position.set(dir * (1.54 / 2), (UPPER_DOOR_HEIGHT - 0.06) / 2 + 0.02, 0);
+      const handleX = dir * 1.32;
+      const plateF = new THREE.Mesh(backplateGeo, brassMat);
+      plateF.position.set(handleX, 1.02, 0.052);
+      const knobF = new THREE.Mesh(knobGeo, brassMat);
+      knobF.position.set(handleX, 1.02, 0.095);
+      const plateB = new THREE.Mesh(backplateGeo, brassMat);
+      plateB.position.set(handleX, 1.02, -0.052);
+      const knobB = new THREE.Mesh(knobGeo, brassMat);
+      knobB.position.set(handleX, 1.02, -0.095);
+      pivot.add(leaf, plateF, knobF, plateB, knobB);
+      frameGroup.add(pivot);
+      fg.add(frameGroup);
+
+      doors.set(d.id, { def: d, pivot, targetAngle: 0, currentAngle: 0 });
+    }
+
+    // Upper floor hiding wardrobes
+    for (const w of UPPER_WARDROBES.filter((it) => it.floor === floorIdx)) {
+      const wg = new THREE.Group();
+      wg.position.set(w.x, baseY, w.z);
+      wg.rotation.y = w.facingYaw;
+
+      const h = 2.38;
+      const panelThick = 0.08;
+      const back = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w.width, h, panelThick)), darkWoodMat);
+      back.position.set(0, h / 2, w.depth / 2 - panelThick / 2);
+      const sideL = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(panelThick, h, w.depth)), darkWoodMat);
+      sideL.position.set(-w.width / 2 + panelThick / 2, h / 2, 0);
+      const sideR = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(panelThick, h, w.depth)), darkWoodMat);
+      sideR.position.set(w.width / 2 - panelThick / 2, h / 2, 0);
+      const top = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w.width + 0.16, 0.14, w.depth + 0.12)), trimMat);
+      top.position.set(0, h + 0.05, 0);
+      const base = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w.width + 0.1, 0.14, w.depth + 0.08)), trimMat);
+      base.position.set(0, 0.07, 0);
+
+      const doorW = (w.width - panelThick * 2) / 2 - 0.01;
+      const doorH = h - 0.18;
+      const wDoorGeo = trackGeo(new THREE.BoxGeometry(doorW, doorH, 0.06));
+      const wKnobGeo = trackGeo(new THREE.SphereGeometry(0.032, 8, 8));
+
+      const leftPivot = new THREE.Group();
+      leftPivot.position.set(-w.width / 2 + panelThick, 0.14, -w.depth / 2 + 0.03);
+      const leftMesh = new THREE.Mesh(wDoorGeo, wardrobeMat);
+      leftMesh.position.set(doorW / 2, doorH / 2, 0);
+      const leftKnob = new THREE.Mesh(wKnobGeo, brassMat);
+      leftKnob.position.set(doorW - 0.1, doorH * 0.48, -0.055);
+      leftPivot.add(leftMesh, leftKnob);
+
+      const rightPivot = new THREE.Group();
+      rightPivot.position.set(w.width / 2 - panelThick, 0.14, -w.depth / 2 + 0.03);
+      const rightMesh = new THREE.Mesh(wDoorGeo, wardrobeMat);
+      rightMesh.position.set(-doorW / 2, doorH / 2, 0);
+      const rightKnob = new THREE.Mesh(wKnobGeo, brassMat);
+      rightKnob.position.set(-doorW + 0.1, doorH * 0.48, -0.055);
+      rightPivot.add(rightMesh, rightKnob);
+
+      wg.add(back, sideL, sideR, top, base, leftPivot, rightPivot);
+      fg.add(wg);
+
+      wardrobes.set(w.id, {
+        def: w,
+        group: wg,
+        leftDoor: leftPivot,
+        rightDoor: rightPivot,
+        occupied: false,
+        doorAngle: 0,
+        swingTimer: 0,
+      });
+    }
+
+    // Upper floor furniture + per-floor InstancedMesh bookshelf books
+    const fBookMatrices: THREE.Matrix4[] = [];
+    const fBookColors: THREE.Color[] = [];
+    for (const f of UPPER_FURNITURE.filter((it) => it.floor === floorIdx)) {
+      addFurniture(f, fg, baseY, fBookMatrices, fBookColors);
+    }
+    if (fBookMatrices.length > 0) {
+      const fBooks = new THREE.InstancedMesh(
+        trackGeo(new THREE.BoxGeometry(1, 1, 1)),
+        trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 })),
+        fBookMatrices.length,
+      );
+      for (let i = 0; i < fBookMatrices.length; i++) {
+        fBooks.setMatrixAt(i, fBookMatrices[i]);
+        fBooks.setColorAt(i, fBookColors[i]);
+      }
+      fBooks.instanceMatrix.needsUpdate = true;
+      if (fBooks.instanceColor) fBooks.instanceColor.needsUpdate = true;
+      fg.add(fBooks);
+    }
+
+    // Upper floor sconces
+    UPPER_SCONCES.filter((sc) => sc.floor === floorIdx).forEach((sc, idx) => {
+      const sg = new THREE.Group();
+      sg.position.set(sc.x, sc.y, sc.z);
+      sg.rotation.y = Math.atan2(sc.nx, sc.nz);
+      const plate = new THREE.Mesh(plateGeo, brassMat);
+      plate.rotation.x = Math.PI / 2;
+      const arm = new THREE.Mesh(armGeo, brassMat);
+      arm.rotation.x = Math.PI / 2;
+      arm.position.set(0, -0.02, 0.12);
+      const bulbMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: sc.color,
+          emissive: new THREE.Color(sc.color),
+          emissiveIntensity: 1.8,
+          roughness: 0.25,
+        }),
+      );
+      const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+      bulb.position.set(0, 0.06, 0.2);
+      const light = new THREE.PointLight(sc.color, sc.intensity, sc.distance, 1.85);
+      light.position.set(0, 0.08, 0.42);
+      sg.add(plate, arm, bulb, light);
+      fg.add(sg);
+      sconces.push({
+        light,
+        bulbMat,
+        baseIntensity: sc.intensity,
+        flickerSpeed: sc.flickerSpeed,
+        phase: (floorIdx * 7 + idx) * 2.17,
+      });
+    });
+
+    // Ascending stair flight departing this floor
+    const nextFlight = HOUSE_STAIRS.find((f) => f.fromFloor === floorIdx);
+    if (nextFlight) addStairFlight(fg, nextFlight);
+
+    // Floor label plaque near the foyer wall
+    const plaque = makeFloorPlaque(HOUSE_FLOOR_LABELS_AR[floorIdx]);
+    plaque.position.set(0, baseY + 2.35, -3.72);
+    fg.add(plaque);
+  }
 
   // 9. Floating atmospheric dust particles (reduced on mobile for smooth FPS)
   const dustCount = isMobile ? 75 : 220;
@@ -935,6 +1416,7 @@ export function buildAbandonedHouse(
 
   return {
     group,
+    floorGroups,
     doors,
     wardrobes,
     sconces,

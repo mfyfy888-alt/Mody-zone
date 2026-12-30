@@ -1,3 +1,5 @@
+import type { ExtraMonsterSnapshot } from './extraMonsters.ts';
+import type { ForestMissionState } from './forestMission.ts';
 import type { MapId } from './maps/types.ts';
 import type { GameModeId, GameModeSelection, SoundWaveEvent } from './modes/types.ts';
 import type { PuzzlePublicState } from './puzzles/types.ts';
@@ -68,6 +70,21 @@ export interface ToolPickupState {
   available: boolean;
 }
 
+export interface GatePartState {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  labelAr: string;
+  collected: boolean;
+}
+
+export interface CemeteryGateState {
+  unlocked: boolean;
+  open: boolean;
+  parts: GatePartState[];
+}
+
 export interface PlayerRoundAward {
   playerId: string;
   name: string;
@@ -133,6 +150,7 @@ export type MonsterStateId = 'patrol' | 'alert' | 'chase' | 'catching' | 'stunne
 
 export interface MonsterSnapshot {
   x: number;
+  y?: number;
   z: number;
   yaw: number;
   state: MonsterStateId;
@@ -151,7 +169,9 @@ export interface RoomSnapshot {
   activeMode: GameModeId;
   toolsEnabled: boolean;
   monsterEnabled: boolean;
+  extraMonstersEnabled?: boolean;
   monster: MonsterSnapshot | null;
+  extraMonster?: ExtraMonsterSnapshot | null;
   blackout: boolean;
   players: PlayerSnapshot[];
   doors: Record<string, boolean>; // true = open
@@ -170,6 +190,8 @@ export interface RoomSnapshot {
   hideSeekPhase: 'hiding' | 'seeking' | null;
   hideSeekEndsAt: number | null;
   exitUnlocked: boolean;
+  gate?: CemeteryGateState | null;
+  forestMission?: ForestMissionState | null;
   endSummary: EndRoundSummary | null;
 }
 
@@ -192,6 +214,7 @@ export type ClientMessage =
   | { type: 'room:setMap'; mapId: MapId }
   | { type: 'room:setToolsEnabled'; enabled: boolean }
   | { type: 'room:setMonsterEnabled'; enabled: boolean }
+  | { type: 'room:setExtraMonstersEnabled'; enabled: boolean }
   | { type: 'player:setTool'; tool: DefenseToolId }
   | { type: 'room:start' }
   | { type: 'room:restart' }
@@ -221,6 +244,14 @@ export type ClientMessage =
   | { type: 'hideSeek:tag'; targetId: string }
   | { type: 'puzzle:submit'; puzzleId: string; answer: string }
   | { type: 'puzzle:part'; puzzleId: string; partId: string }
+  | { type: 'gate:pickup'; partId: string }
+  | { type: 'forest:lightLantern'; lanternId: string }
+  | { type: 'forest:readGraveNote' }
+  | { type: 'forest:inspectGrave'; graveIndex: number }
+  | { type: 'forest:pickupMatches' }
+  | { type: 'forest:lightCandle' }
+  | { type: 'forest:solvePortraits'; order: number[] }
+  | { type: 'forest:openSafe'; code: string }
   | { type: 'tool:use' }
   | { type: 'tool:pickup'; pickupId: string }
   | { type: 'sound:voice'; level: number }
@@ -237,10 +268,12 @@ export type ServerMessage =
   | { type: 'room:mapUpdated'; mapId: MapId }
   | { type: 'room:toolsEnabledUpdated'; enabled: boolean }
   | { type: 'room:monsterEnabledUpdated'; enabled: boolean }
+  | { type: 'room:extraMonstersEnabledUpdated'; enabled: boolean }
   | { type: 'room:blackout'; blackout: boolean }
   | { type: 'room:notice'; text: string }
   | { type: 'room:ended'; summary: EndRoundSummary }
-  | { type: 'world:tick'; t: number; players: PlayerSnapshot[]; monster?: MonsterSnapshot | null }
+  | { type: 'world:tick'; t: number; players: PlayerSnapshot[]; monster?: MonsterSnapshot | null; extraMonster?: ExtraMonsterSnapshot | null }
+  | { type: 'extraMonster:warning'; x: number; y: number; z: number; nameAr: string }
   | { type: 'monster:alert'; x: number; z: number }
   | { type: 'monster:catch'; playerId: string; x: number; z: number }
   | { type: 'door:updated'; doorId: string; open: boolean }
@@ -252,6 +285,23 @@ export type ServerMessage =
   | { type: 'key:updated'; keys: KeyState[]; collected: number; required: number; exitUnlocked: boolean }
   | { type: 'generator:updated'; generators: GeneratorState[]; onCount: number; required: number; exitUnlocked: boolean }
   | { type: 'puzzle:updated'; puzzle: PuzzlePublicState; solvedNow?: boolean; wrongNow?: boolean; keysCollected?: number; exitUnlocked?: boolean }
+  | { type: 'gate:updated'; gate: CemeteryGateState }
+  | {
+      type: 'forest:updated';
+      mission: ForestMissionState;
+      bannerAr?: string;
+      soundEvent?:
+        | 'slam'
+        | 'lantern'
+        | 'dig'
+        | 'candle'
+        | 'safe'
+        | 'portraits'
+        | 'knock'
+        | 'bell'
+        | 'wolf'
+        | 'unlock';
+    }
   | { type: 'tool:used'; playerId: string; tool: DefenseToolId; x: number; y: number; z: number; chargesLeft: number }
   | { type: 'tool:pickupsUpdated'; pickups: ToolPickupState[] }
   | { type: 'sound:wave'; wave: SoundWaveEvent }

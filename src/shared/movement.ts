@@ -4,6 +4,7 @@ import {
   WALK_SPEED,
   resolveCircleCollisions,
 } from './houseMap.ts';
+import { getHouseSurfaceY } from './houseFloors.ts';
 import { resolveCircleCollisionsForMap, type MapDefinition } from './maps/index.ts';
 
 export const GROUND_ACCEL = 26;
@@ -107,31 +108,13 @@ export function stepPlayerPhysics(
     jumped = true;
   }
 
-  // Vertical motion (gravity + floor landing)
-  if (!state.grounded || state.vy > 0) {
-    state.vy -= GRAVITY * clampedDt;
-    state.y += state.vy * clampedDt;
-    if (state.y >= MAX_JUMP_HEIGHT) {
-      state.y = MAX_JUMP_HEIGHT;
-      if (state.vy > 0) state.vy = 0;
-    }
-    if (state.y <= 0) {
-      state.y = 0;
-      state.vy = 0;
-      state.grounded = true;
-    }
-  } else {
-    state.y = 0;
-    state.vy = 0;
-  }
-
-  // Horizontal integration + collision resolution
+  // Horizontal integration + collision resolution (floor-aware on House)
   const prevX = state.x;
   const prevZ = state.z;
   const nextX = state.x + state.vx * clampedDt;
   const nextZ = state.z + state.vz * clampedDt;
   const resolved = map
-    ? resolveCircleCollisionsForMap(map, nextX, nextZ, PLAYER_RADIUS, openDoors)
+    ? resolveCircleCollisionsForMap(map, nextX, nextZ, PLAYER_RADIUS, openDoors, state.y)
     : resolveCircleCollisions(nextX, nextZ, PLAYER_RADIUS, openDoors);
 
   // If pushed back sharply by a wall, bleed velocity along that axis so sliding feels smooth
@@ -146,6 +129,27 @@ export function stepPlayerPhysics(
 
   state.x = resolved.x;
   state.z = resolved.z;
+
+  // Vertical motion (gravity + continuous multi-floor & stair ramp landing)
+  const surfaceY = map?.id === 'house' ? getHouseSurfaceY(state.x, state.z, state.y) : 0;
+  if (!state.grounded || state.vy > 0) {
+    state.vy -= GRAVITY * clampedDt;
+    state.y += state.vy * clampedDt;
+    const maxY = surfaceY + MAX_JUMP_HEIGHT;
+    if (state.y >= maxY) {
+      state.y = maxY;
+      if (state.vy > 0) state.vy = 0;
+    }
+    if (state.y <= surfaceY) {
+      state.y = surfaceY;
+      state.vy = 0;
+      state.grounded = true;
+    }
+  } else {
+    // Stay glued smoothly to ramps/stairs when walking up or down
+    state.y = surfaceY;
+    state.vy = 0;
+  }
 
   const horizSpeed = Math.hypot(state.vx, state.vz);
   state.moving = horizSpeed > 0.25;

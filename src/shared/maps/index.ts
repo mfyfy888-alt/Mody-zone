@@ -1,4 +1,10 @@
-import { getDoorAABB, type AABB, type RoomDef } from '../houseMap.ts';
+import { getDoorAABB, getWardrobeAABB, type AABB, type RoomDef } from '../houseMap.ts';
+import {
+  buildAABBsForFurniture,
+  buildAABBsForWalls,
+  getHouseFloorIndex,
+  getStairCollidersForFloor,
+} from '../houseFloors.ts';
 import { forestMap } from './forest.ts';
 import { hospitalMap } from './hospital.ts';
 import { houseMap } from './house.ts';
@@ -13,6 +19,25 @@ export const MAPS: Record<MapId, MapDefinition> = {
 };
 
 export const MAP_LIST: MapDefinition[] = [houseMap, hospitalMap, schoolMap, forestMap];
+
+const houseFloorColliderCache = new Map<number, AABB[]>();
+
+function getHouseFloorColliders(map: MapDefinition, floorIdx: number): AABB[] {
+  let cached = houseFloorColliderCache.get(floorIdx);
+  if (cached) return cached;
+
+  const walls = map.walls.filter((w) => (w.floor ?? 0) === floorIdx);
+  const furn = map.furniture.filter((f) => (f.floor ?? 0) === floorIdx);
+  const wardrobes = map.wardrobes.filter((w) => (w.floor ?? 0) === floorIdx);
+  cached = [
+    ...buildAABBsForWalls(walls),
+    ...buildAABBsForFurniture(furn),
+    ...wardrobes.map(getWardrobeAABB),
+    ...getStairCollidersForFloor(floorIdx),
+  ];
+  houseFloorColliderCache.set(floorIdx, cached);
+  return cached;
+}
 
 export function isValidMapId(raw: unknown): raw is MapId {
   return raw === 'house' || raw === 'hospital' || raw === 'school' || raw === 'forest';
@@ -29,12 +54,19 @@ export function resolveCircleCollisionsForMap(
   z: number,
   radius: number,
   openDoors: Record<string, boolean>,
+  currentY = 0,
 ): { x: number; z: number } {
   let rx = Math.max(-map.halfW + map.wallThickness / 2 + radius, Math.min(map.halfW - map.wallThickness / 2 - radius, x));
   let rz = Math.max(-map.halfD + map.wallThickness / 2 + radius, Math.min(map.halfD - map.wallThickness / 2 - radius, z));
 
-  const boxes: AABB[] = [...map.staticColliders];
+  const isHouse = map.id === 'house';
+  const floorIdx = isHouse ? getHouseFloorIndex(currentY) : 0;
+  const boxes: AABB[] = isHouse
+    ? [...getHouseFloorColliders(map, floorIdx)]
+    : [...map.staticColliders];
+
   for (const d of map.doors) {
+    if (isHouse && (d.floor ?? 0) !== floorIdx) continue;
     if (!openDoors[d.id]) {
       boxes.push(getDoorAABB(d));
     }
@@ -73,8 +105,10 @@ export function resolveCircleCollisionsForMap(
   return { x: rx, z: rz };
 }
 
-export function getRoomForMap(map: MapDefinition, x: number, z: number): RoomDef | null {
+export function getRoomForMap(map: MapDefinition, x: number, z: number, currentY = 0): RoomDef | null {
+  const floorIdx = map.id === 'house' ? getHouseFloorIndex(currentY) : 0;
   for (const r of map.rooms) {
+    if (map.id === 'house' && (r.floor ?? 0) !== floorIdx) continue;
     if (x >= r.minX && x <= r.maxX && z >= r.minZ && z <= r.maxZ) {
       return r;
     }
@@ -82,17 +116,20 @@ export function getRoomForMap(map: MapDefinition, x: number, z: number): RoomDef
   return null;
 }
 
-export function getRoomNameForMap(map: MapDefinition, x: number, z: number): string {
-  return getRoomForMap(map, x, z)?.nameAr ?? map.nameAr;
+export function getRoomNameForMap(map: MapDefinition, x: number, z: number, currentY = 0): string {
+  return getRoomForMap(map, x, z, currentY)?.nameAr ?? map.nameAr;
 }
 
-export function getFloorTypeForMap(map: MapDefinition, x: number, z: number): RoomDef['floorType'] {
-  return getRoomForMap(map, x, z)?.floorType ?? 'wood';
+export function getFloorTypeForMap(map: MapDefinition, x: number, z: number, currentY = 0): RoomDef['floorType'] {
+  return getRoomForMap(map, x, z, currentY)?.floorType ?? 'wood';
 }
 
-export function getReverbZoneForMap(map: MapDefinition, x: number, z: number): 'room' | 'corridor' | 'outdoor' {
+export function getReverbZoneForMap(map: MapDefinition, x: number, z: number, currentY = 0): 'room' | 'corridor' | 'outdoor' {
   if (map.atmosphere.outdoor) return 'outdoor';
-  const room = getRoomForMap(map, x, z);
+  if (map.id === 'house' && getHouseFloorIndex(currentY) === 3 && (z > -4 || x < -8 || x > 8)) {
+    return 'outdoor';
+  }
+  const room = getRoomForMap(map, x, z, currentY);
   if (room && map.corridorRoomIds.includes(room.id)) return 'corridor';
   return 'room';
 }

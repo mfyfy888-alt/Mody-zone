@@ -56,18 +56,25 @@ export interface HouseTextures {
   dispose: () => void;
 }
 
-export function createHouseTextures(maxAnisotropy: number): HouseTextures {
-  const aniso = Math.min(8, Math.max(1, maxAnisotropy));
+function createScaledCanvas(logicalW: number, logicalH: number, scale: number): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(16, Math.round(logicalW * scale));
+  canvas.height = Math.max(16, Math.round(logicalH * scale));
+  const ctx = canvas.getContext('2d')!;
+  if (scale !== 1) ctx.scale(scale, scale);
+  return { canvas, ctx };
+}
+
+export function createHouseTextures(maxAnisotropy: number, lowPerf = false): HouseTextures {
+  const aniso = Math.min(lowPerf ? 2 : 4, Math.max(1, maxAnisotropy));
+  const texScale = lowPerf ? 0.5 : 1;
 
   // 1. Weathered dark wood floorboards + bump
-  const woodCanvas = document.createElement('canvas');
-  woodCanvas.width = 512;
-  woodCanvas.height = 512;
-  const wctx = woodCanvas.getContext('2d')!;
-  const woodBumpCanvas = document.createElement('canvas');
-  woodBumpCanvas.width = 512;
-  woodBumpCanvas.height = 512;
-  const wbctx = woodBumpCanvas.getContext('2d')!;
+  const { canvas: woodCanvas, ctx: wctx } = createScaledCanvas(512, 512, texScale);
+  const { canvas: woodBumpCanvas, ctx: wbctx } = createScaledCanvas(512, 512, texScale);
   const wrand = seededRand(101);
 
   const plankCount = 8;
@@ -121,10 +128,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   }
 
   // 2. Old cracked kitchen checkerboard tiles
-  const tileCanvas = document.createElement('canvas');
-  tileCanvas.width = 512;
-  tileCanvas.height = 512;
-  const tctx = tileCanvas.getContext('2d')!;
+  const { canvas: tileCanvas, ctx: tctx } = createScaledCanvas(512, 512, texScale);
   const trand = seededRand(202);
   const tSize = 64;
   for (let row = 0; row < 8; row++) {
@@ -148,10 +152,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   }
 
   // 3. Storage concrete/stone floor
-  const stoneCanvas = document.createElement('canvas');
-  stoneCanvas.width = 256;
-  stoneCanvas.height = 256;
-  const sctx = stoneCanvas.getContext('2d')!;
+  const { canvas: stoneCanvas, ctx: sctx } = createScaledCanvas(256, 256, texScale);
   const srand = seededRand(303);
   sctx.fillStyle = '#2d2d2b';
   sctx.fillRect(0, 0, 256, 256);
@@ -165,14 +166,8 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   }
 
   // 4. Damp aged plaster wall with wooden wainscoting
-  const plasterCanvas = document.createElement('canvas');
-  plasterCanvas.width = 512;
-  plasterCanvas.height = 512;
-  const pctx = plasterCanvas.getContext('2d')!;
-  const plasterBump = document.createElement('canvas');
-  plasterBump.width = 512;
-  plasterBump.height = 512;
-  const pbctx = plasterBump.getContext('2d')!;
+  const { canvas: plasterCanvas, ctx: pctx } = createScaledCanvas(512, 512, texScale);
+  const { canvas: plasterBump, ctx: pbctx } = createScaledCanvas(512, 512, texScale);
   const prand = seededRand(404);
 
   // Base aged slate-olive wallpaper/plaster
@@ -234,10 +229,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   pctx.fillRect(0, 492, 512, 20);
 
   // 5. Ceiling texture
-  const ceilCanvas = document.createElement('canvas');
-  ceilCanvas.width = 512;
-  ceilCanvas.height = 512;
-  const cctx = ceilCanvas.getContext('2d')!;
+  const { canvas: ceilCanvas, ctx: cctx } = createScaledCanvas(512, 512, texScale);
   const crand = seededRand(505);
   cctx.fillStyle = '#2a2a29';
   cctx.fillRect(0, 0, 512, 512);
@@ -267,10 +259,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   }
 
   // 6. Paneled dark oak door texture
-  const doorCanvas = document.createElement('canvas');
-  doorCanvas.width = 256;
-  doorCanvas.height = 512;
-  const dctx = doorCanvas.getContext('2d')!;
+  const { canvas: doorCanvas, ctx: dctx } = createScaledCanvas(256, 512, texScale);
   dctx.fillStyle = '#3f2c1f';
   dctx.fillRect(0, 0, 256, 512);
   for (let g = 0; g < 60; g++) {
@@ -292,10 +281,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   drawPanel(28, 256, 200, 210);
 
   // 7. Slatted wardrobe doors texture
-  const wardCanvas = document.createElement('canvas');
-  wardCanvas.width = 256;
-  wardCanvas.height = 512;
-  const wrctx = wardCanvas.getContext('2d')!;
+  const { canvas: wardCanvas, ctx: wrctx } = createScaledCanvas(256, 512, texScale);
   wrctx.fillStyle = '#2c1e15';
   wrctx.fillRect(0, 0, 256, 512);
   wrctx.strokeStyle = '#180f0a';
@@ -320,10 +306,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   wrctx.strokeRect(148, 300, 82, 165);
 
   // 8. Vintage geometric foyer rug
-  const rugCanvas = document.createElement('canvas');
-  rugCanvas.width = 512;
-  rugCanvas.height = 512;
-  const rctx = rugCanvas.getContext('2d')!;
+  const { canvas: rugCanvas, ctx: rctx } = createScaledCanvas(512, 512, texScale);
   rctx.fillStyle = '#462221';
   rctx.fillRect(0, 0, 512, 512);
   rctx.strokeStyle = '#75583a';
@@ -360,10 +343,7 @@ export function createHouseTextures(maxAnisotropy: number): HouseTextures {
   rctx.restore();
 
   // 9. Arabic Exit Sign texture
-  const exitCanvas = document.createElement('canvas');
-  exitCanvas.width = 512;
-  exitCanvas.height = 160;
-  const ectx = exitCanvas.getContext('2d')!;
+  const { canvas: exitCanvas, ctx: ectx } = createScaledCanvas(512, 160, texScale);
   ectx.fillStyle = '#210b0b';
   ectx.fillRect(0, 0, 512, 160);
   ectx.strokeStyle = '#a33535';

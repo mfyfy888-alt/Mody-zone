@@ -24,6 +24,7 @@ export interface MirrorDef {
 
 export interface BreakablePropDef {
   id: string;
+  floor?: number;
   kind: 'vase' | 'bottle' | 'lamp' | 'mug' | 'flask' | 'lantern';
   material: 'glass' | 'ceramic';
   x: number;

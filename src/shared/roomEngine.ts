@@ -6,6 +6,33 @@ import {
   getWardrobeInsidePosition,
 } from './houseMap.ts';
 import {
+  getConnectingStair,
+  getHouseFloorIndex,
+  getHouseFloorY,
+  getHouseSurfaceY,
+} from './houseFloors.ts';
+import {
+  createBehindYouMonster,
+  stepBehindYouMonster,
+  toExtraMonsterSnapshot,
+  type ExtraMonsterServerState,
+} from './extraMonsters.ts';
+import {
+  CEMETERY_HOUSE_DOOR_ID,
+  CEMETERY_HOUSE_PROPS,
+  FOREST_GENERATOR_SPOTS,
+  FOREST_STAGE_BANNERS_AR,
+  cloneForestMission,
+  createInitialForestMission,
+  isInsideCemeteryHouse,
+  type ForestMissionState,
+} from './forestMission.ts';
+import {
+  CEMETERY_GATE_ID,
+  CEMETERY_GATE_PART_SPAWNS,
+  CEMETERY_GRAVES,
+} from './maps/forest.ts';
+import {
   getMapDefinition,
   isValidMapId,
   resolveCircleCollisionsForMap,
@@ -29,6 +56,7 @@ import {
   ROUND_SONG_URL,
   TOOL_MAX_CHARGES,
   type BananaState,
+  type CemeteryGateState,
   type ClientMessage,
   type DefenseToolId,
   type EmoteId,
@@ -71,11 +99,13 @@ const CRAWLER_VOICE_THRESHOLD_SONG = 0.32;
 export interface MonsterServerState {
   active: boolean;
   x: number;
+  y: number;
   z: number;
   yaw: number;
   state: MonsterStateId;
   speed: number;
   targetX: number;
+  targetY: number;
   targetZ: number;
   alertUntil: number;
   stateUntil: number;
@@ -86,6 +116,7 @@ export interface MonsterServerState {
   stuckTimer: number;
   pendingEndAt: number | null;
   lastBroadcastX: number;
+  lastBroadcastY: number;
   lastBroadcastZ: number;
   lastBroadcastState: MonsterStateId;
 }
@@ -148,7 +179,9 @@ export interface SharedRoom {
   activeMode: GameModeId;
   toolsEnabled: boolean;
   monsterEnabled: boolean;
+  extraMonstersEnabled: boolean;
   monster: MonsterServerState;
+  behindYou: ExtraMonsterServerState | null;
   blackout: boolean;
   nextBlackoutToggleAt: number | null;
   nextKeyRelocateAt: number | null;
@@ -169,6 +202,10 @@ export interface SharedRoom {
   hideSeekPhase: 'hiding' | 'seeking' | null;
   hideSeekEndsAt: number | null;
   exitUnlocked: boolean;
+  gate: CemeteryGateState | null;
+  forestMission: ForestMissionState | null;
+  nextForestKnockAt: number | null;
+  nextForestBellAt: number | null;
   roundStartedAt: number;
   endSummary: EndRoundSummary | null;
   replayRing: ReplayFrame[];
@@ -254,6 +291,17 @@ function createInitialKeys(
 function createInitialGenerators(
   map: MapDefinition,
 ): { generators: GeneratorState[]; required: number } {
+  if (map.id === 'forest') {
+    const shuffled = [...FOREST_GENERATOR_SPOTS].sort(() => Math.random() - 0.5).slice(0, 3);
+    const generators = shuffled.map((g, idx) => ({
+      id: `fg-${idx + 1}`,
+      x: g.x,
+      z: g.z,
+      labelAr: g.labelAr,
+      on: false,
+    }));
+    return { generators, required: generators.length };
+  }
   const generators = map.generators.map((g) => ({
     id: g.id,
     x: g.x,
@@ -277,6 +325,7 @@ function createInitialMonster(
   let best = { x: 0, z: -6 };
   let bestDist = -1;
   for (const r of map.rooms) {
+    if (map.id === 'house' && (r.floor ?? 0) !== 0) continue;
     const cx = (r.minX + r.maxX) / 2;
     const cz = (r.minZ + r.maxZ) / 2;
     const d = Math.hypot(cx - sp0.x, cz - sp0.z);
@@ -291,15 +340,18 @@ function createInitialMonster(
     best.z,
     CRAWLER_RADIUS,
     {},
+    0,
   );
   return {
     active,
     x: safe.x,
+    y: 0,
     z: safe.z,
     yaw: 0,
     state: 'patrol',
     speed: 0,
     targetX: safe.x,
+    targetY: 0,
     targetZ: safe.z,
     alertUntil: 0,
     stateUntil: 0,
@@ -310,6 +362,7 @@ function createInitialMonster(
     stuckTimer: 0,
     pendingEndAt: null,
     lastBroadcastX: safe.x,
+    lastBroadcastY: 0,
     lastBroadcastZ: safe.z,
     lastBroadcastState: 'patrol',
   };
@@ -402,7 +455,9 @@ export function createSharedRoom(
     activeMode: 'classic',
     toolsEnabled: true,
     monsterEnabled: true,
+    extraMonstersEnabled: true,
     monster: createInitialMonster(map, false),
+    behindYou: null,
     blackout: false,
     nextBlackoutToggleAt: null,
     nextKeyRelocateAt: null,
@@ -423,6 +478,10 @@ export function createSharedRoom(
     hideSeekPhase: null,
     hideSeekEndsAt: null,
     exitUnlocked: true,
+    gate: null,
+    forestMission: null,
+    nextForestKnockAt: null,
+    nextForestBellAt: null,
     roundStartedAt: now,
     endSummary: null,
     replayRing: [],
@@ -521,6 +580,7 @@ export function toMonsterSnapshot(
   if (!m.active) return null;
   return {
     x: Number(m.x.toFixed(3)),
+    y: Number(m.y.toFixed(3)),
     z: Number(m.z.toFixed(3)),
     yaw: Number(m.yaw.toFixed(3)),
     state: m.state,
@@ -544,7 +604,9 @@ export function toRoomSnapshot(
     activeMode: room.activeMode,
     toolsEnabled: room.toolsEnabled,
     monsterEnabled: room.monsterEnabled,
+    extraMonstersEnabled: room.extraMonstersEnabled,
     monster: toMonsterSnapshot(room.monster),
+    extraMonster: toExtraMonsterSnapshot(room.behindYou),
     blackout: room.blackout,
     players: Array.from(room.players.values()).map((p) =>
       toPlayerSnapshot(p, now),
@@ -565,6 +627,16 @@ export function toRoomSnapshot(
     hideSeekPhase: room.hideSeekPhase,
     hideSeekEndsAt: room.hideSeekEndsAt,
     exitUnlocked: room.exitUnlocked,
+    gate: room.gate
+      ? {
+          unlocked: room.gate.unlocked,
+          open: room.gate.open,
+          parts: room.gate.parts.map((pt) => ({ ...pt })),
+        }
+      : null,
+    forestMission: room.forestMission
+      ? cloneForestMission(room.forestMission)
+      : null,
     endSummary: room.endSummary,
   };
 }
@@ -589,20 +661,23 @@ export function roomNeedsTickLoop(room: SharedRoom): boolean {
 function pickRandomPatrolTarget(
   map: MapDefinition,
   curX: number,
+  curY: number,
   curZ: number,
-): { x: number; z: number } {
+): { x: number; y: number; z: number } {
   const candidates = map.rooms.map((r) => ({
     x:
       (r.minX + r.maxX) / 2 +
       (Math.random() - 0.5) * Math.min(2.4, (r.maxX - r.minX) * 0.45),
+    y: map.id === 'house' ? getHouseFloorY(r.floor ?? 0) : 0,
     z:
       (r.minZ + r.maxZ) / 2 +
       (Math.random() - 0.5) * Math.min(2.4, (r.maxZ - r.minZ) * 0.45),
   }));
-  const far = candidates.filter((c) => Math.hypot(c.x - curX, c.z - curZ) > 3.5);
+  const far = candidates.filter((c) => Math.hypot(c.x - curX, c.y - curY, c.z - curZ) > 3.5);
   const pool = far.length > 0 ? far : candidates;
-  const pick = pool[Math.floor(Math.random() * pool.length)] ?? { x: 0, z: 0 };
-  return resolveCircleCollisionsForMap(map, pick.x, pick.z, CRAWLER_RADIUS, {});
+  const pick = pool[Math.floor(Math.random() * pool.length)] ?? { x: 0, y: 0, z: 0 };
+  const safe = resolveCircleCollisionsForMap(map, pick.x, pick.z, CRAWLER_RADIUS, {}, pick.y);
+  return { x: safe.x, y: pick.y, z: safe.z };
 }
 
 function captureReplayClip(room: SharedRoom, label: string): void {
@@ -759,13 +834,15 @@ function notifyMonsterSound(
   z: number,
   priority: number,
   now = Date.now(),
+  y = 0,
 ): void {
   const m = room.monster;
   if (room.phase !== 'exploring' || !m.active) return;
   if (m.state === 'catching' || m.state === 'stunned') return;
 
-  const dist = Math.hypot(x - m.x, z - m.z);
-  const hearingRange = priority >= 0.75 ? 32 : 24;
+  const floorDiff = room.mapId === 'house' ? Math.abs(getHouseFloorIndex(y) - getHouseFloorIndex(m.y)) : 0;
+  const dist = Math.hypot(x - m.x, z - m.z) + floorDiff * 5.5;
+  const hearingRange = priority >= 0.75 ? 34 : 24;
   if (dist > hearingRange) return;
 
   const stale = now - m.lastSoundAt > 2400;
@@ -774,6 +851,7 @@ function notifyMonsterSound(
   }
 
   m.targetX = x;
+  m.targetY = room.mapId === 'house' ? getHouseFloorY(getHouseFloorIndex(y)) : 0;
   m.targetZ = z;
   m.lastSoundPriority = priority;
   m.lastSoundAt = now;
@@ -811,8 +889,9 @@ function stepMonsterAI(
     m.speed = 0;
     if (now >= m.stateUntil) {
       m.state = 'patrol';
-      const next = pickRandomPatrolTarget(map, m.x, m.z);
+      const next = pickRandomPatrolTarget(map, m.x, m.y, m.z);
       m.targetX = next.x;
+      m.targetY = next.y;
       m.targetZ = next.z;
     }
     return m.state !== m.lastBroadcastState;
@@ -834,30 +913,67 @@ function stepMonsterAI(
     return true;
   }
 
-  const dx = m.targetX - m.x;
-  const dz = m.targetZ - m.z;
-  const distToTarget = Math.hypot(dx, dz);
+  // On the multi-floor House map, steer toward the connecting stair landing when changing floors
+  let navX = m.targetX;
+  let navZ = m.targetZ;
+  const isHouse = map.id === 'house';
+  if (isHouse) {
+    const monsterFloor = getHouseFloorIndex(m.y);
+    const targetFloor = getHouseFloorIndex(m.targetY);
+    if (monsterFloor !== targetFloor) {
+      const stair = getConnectingStair(monsterFloor, targetFloor);
+      if (stair) {
+        const cx = (stair.minX + stair.maxX) / 2;
+        const goingUp = targetFloor > monsterFloor;
+        const inLaneX = m.x >= stair.minX + 0.2 && m.x <= stair.maxX - 0.2;
+        if (goingUp) {
+          if (inLaneX && m.z <= stair.zBottom + 0.25 && m.z >= stair.zTop - 0.4) {
+            navX = cx;
+            navZ = stair.zTop - 1.0;
+          } else {
+            navX = cx;
+            navZ = stair.zBottom + 0.75;
+          }
+        } else {
+          if (inLaneX && m.z >= stair.zTop - 0.25 && m.z <= stair.zBottom + 0.4) {
+            navX = cx;
+            navZ = stair.zBottom + 1.0;
+          } else {
+            navX = cx;
+            navZ = stair.zTop - 0.75;
+          }
+        }
+      }
+    }
+  }
 
-  if (distToTarget < 0.9) {
+  const dx = navX - m.x;
+  const dz = navZ - m.z;
+  const distToNav = Math.hypot(dx, dz);
+  const distToFinal = Math.hypot(m.targetX - m.x, m.targetZ - m.z);
+  const sameFinalFloor = !isHouse || getHouseFloorIndex(m.y) === getHouseFloorIndex(m.targetY);
+
+  if (sameFinalFloor && distToFinal < 0.9) {
     if (m.state === 'chase') {
       m.state = 'patrol';
       m.patrolWaitUntil = now + 900;
       m.lastSoundPriority = 0;
     }
     if (now >= m.patrolWaitUntil) {
-      const next = pickRandomPatrolTarget(map, m.x, m.z);
+      const next = pickRandomPatrolTarget(map, m.x, m.y, m.z);
       m.targetX = next.x;
+      m.targetY = next.y;
       m.targetZ = next.z;
     }
     m.speed = 0;
-  } else {
+  } else if (distToNav > 0.05) {
     const slowMult = now < m.slowUntil ? 0.5 : 1;
     const baseSpeed =
       m.state === 'chase' ? CRAWLER_CHASE_SPEED : CRAWLER_PATROL_SPEED;
     const moveSpeed = baseSpeed * slowMult;
-    const step = Math.min(distToTarget, moveSpeed * dt);
-    const dirX = dx / distToTarget;
-    const dirZ = dz / distToTarget;
+    const step = Math.min(distToNav, moveSpeed * dt);
+    const dirX = dx / distToNav;
+    const dirZ = dz / distToNav;
 
     let next = resolveCircleCollisionsForMap(
       map,
@@ -865,6 +981,7 @@ function stepMonsterAI(
       m.z + dirZ * step,
       CRAWLER_RADIUS,
       room.doors,
+      m.y,
     );
     let moved = Math.hypot(next.x - m.x, next.z - m.z);
 
@@ -882,6 +999,7 @@ function stepMonsterAI(
           m.z + az * step,
           CRAWLER_RADIUS,
           room.doors,
+          m.y,
         );
         const g = Math.hypot(cand.x - m.x, cand.z - m.z);
         if (g > bestGain + 0.005) {
@@ -899,8 +1017,9 @@ function stepMonsterAI(
         m.stuckTimer = 0;
         m.state = 'patrol';
         m.lastSoundPriority = 0;
-        const alt = pickRandomPatrolTarget(map, m.x, m.z);
+        const alt = pickRandomPatrolTarget(map, m.x, m.y, m.z);
         m.targetX = alt.x;
+        m.targetY = alt.y;
         m.targetZ = alt.z;
       }
     } else {
@@ -914,13 +1033,19 @@ function stepMonsterAI(
 
     m.x = next.x;
     m.z = next.z;
+    if (isHouse) {
+      m.y = getHouseSurfaceY(m.x, m.z, m.y);
+    } else {
+      m.y = 0;
+    }
     m.speed = moved / Math.max(0.001, dt);
   }
 
-  // Catch check: blind — catches only if physically close to a non-caught player
+  // Catch check: blind — catches only if physically close on the same floor
   // Wardrobe hides players completely as long as they stay quiet.
   for (const p of room.players.values()) {
     if (p.caught) continue;
+    if (Math.abs(p.y - m.y) > 1.85) continue;
     const isHidingQuiet =
       Boolean(p.hidingInWardrobeId) && now > p.loudInWardrobeUntil;
     if (isHidingQuiet) continue;
@@ -977,7 +1102,8 @@ function stepMonsterAI(
 
   return (
     m.state !== m.lastBroadcastState ||
-    Math.hypot(m.x - m.lastBroadcastX, m.z - m.lastBroadcastZ) > 0.015
+    Math.hypot(m.x - m.lastBroadcastX, m.z - m.lastBroadcastZ) > 0.015 ||
+    Math.abs(m.y - m.lastBroadcastY) > 0.02
   );
 }
 
@@ -1017,12 +1143,47 @@ export function resetRoomForRound(
   room.puzzles = createPuzzlesForMap(map.id);
   room.monster = createInitialMonster(
     map,
-    phase === 'exploring' && isMonsterAllowed(room),
+    phase === 'exploring' && isMonsterAllowed(room) && map.id !== 'forest',
   );
+  room.behindYou =
+    map.id === 'house' &&
+    phase === 'exploring' &&
+    room.extraMonstersEnabled &&
+    room.activeMode !== 'hide_seek'
+      ? createBehindYouMonster(true)
+      : null;
   room.exitUnlocked =
+    map.id !== 'forest' &&
     room.activeMode !== 'keys' &&
     room.activeMode !== 'generators' &&
     room.activeMode !== 'friday_night';
+  room.nextForestKnockAt = null;
+  room.nextForestBellAt = null;
+
+  if (map.id === 'forest') {
+    const westPick =
+      CEMETERY_GATE_PART_SPAWNS.west[
+        Math.floor(Math.random() * CEMETERY_GATE_PART_SPAWNS.west.length)
+      ];
+    const eastPick =
+      CEMETERY_GATE_PART_SPAWNS.east[
+        Math.floor(Math.random() * CEMETERY_GATE_PART_SPAWNS.east.length)
+      ];
+    room.doors[CEMETERY_GATE_ID] = false;
+    room.doors[CEMETERY_HOUSE_DOOR_ID] = false;
+    room.gate = {
+      unlocked: false,
+      open: false,
+      parts: [
+        { ...westPick, collected: false },
+        { ...eastPick, collected: false },
+      ],
+    };
+    room.forestMission = createInitialForestMission();
+  } else {
+    room.gate = null;
+    room.forestMission = null;
+  }
 
   if (phase === 'exploring') {
     room.songTriggerAt = now + ROUND_SONG_DELAY_MS;
@@ -1135,6 +1296,17 @@ export function handleRoomMessage(
       break;
     }
 
+    case 'room:setExtraMonstersEnabled': {
+      if (room.hostId !== player.id || room.phase !== 'lobby') return;
+      room.extraMonstersEnabled = Boolean(msg.enabled);
+      transport.onMetaChanged?.(room);
+      transport.broadcast(room, {
+        type: 'room:extraMonstersEnabledUpdated',
+        enabled: room.extraMonstersEnabled,
+      });
+      break;
+    }
+
     case 'player:setTool': {
       if (room.phase !== 'lobby') return;
       const tool = sanitizeTool(msg.tool);
@@ -1156,6 +1328,13 @@ export function handleRoomMessage(
           type: 'room:state',
           snapshot: toRoomSnapshot(room, now),
         });
+        if (room.mapId === 'forest' && room.forestMission) {
+          transport.broadcast(room, {
+            type: 'forest:updated',
+            mission: cloneForestMission(room.forestMission),
+            bannerAr: FOREST_STAGE_BANNERS_AR.gate,
+          });
+        }
         if (room.activeMode === 'hide_seek' && room.seekerId) {
           const seekerName = room.players.get(room.seekerId)?.name ?? 'لاعب';
           transport.broadcast(room, {
@@ -1196,6 +1375,7 @@ export function handleRoomMessage(
           player.z,
           clamp(level * 1.15, 0.55, 1.0),
           now,
+          player.y,
         );
       }
 
@@ -1211,7 +1391,7 @@ export function handleRoomMessage(
         transport,
         'voice',
         player.x,
-        1.35,
+        player.y + 1.35,
         player.z,
         scaled,
         player.id,
@@ -1285,7 +1465,7 @@ export function handleRoomMessage(
                 transport,
                 'sprint',
                 player.x,
-                0.12,
+                player.y + 0.12,
                 player.z,
                 0.88,
                 player.id,
@@ -1293,7 +1473,7 @@ export function handleRoomMessage(
             }
           }
           if (player.grounded && player.sprinting) {
-            notifyMonsterSound(room, transport, player.x, player.z, 0.62, now);
+            notifyMonsterSound(room, transport, player.x, player.z, 0.62, now, player.y);
           }
         }
       }
@@ -1310,11 +1490,68 @@ export function handleRoomMessage(
       if (player.hidingInWardrobeId) return;
       const door = map.doors.find((d) => d.id === msg.doorId);
       if (!door) return;
+      const doorY = map.id === 'house' ? getHouseFloorY(door.floor ?? 0) : 0;
+      if (Math.abs(player.y - doorY) > 2.2) return;
       const dist = Math.hypot(player.x - door.x, player.z - door.z);
       if (dist > DOOR_INTERACT_DIST + 0.7) return;
 
+      if (door.id === CEMETERY_GATE_ID && room.gate && !room.gate.unlocked) {
+        transport.sendToPlayer(player.id, {
+          type: 'room:notice',
+          text: 'البوابة مقفولة! دوّروا على جزئين المفتاح برا السور.',
+        });
+        return;
+      }
+
+      if (door.id === CEMETERY_HOUSE_DOOR_ID && room.forestMission) {
+        const fm = room.forestMission;
+        if (!fm.cottageUnlocked) {
+          transport.sendToPlayer(player.id, {
+            type: 'room:notice',
+            text: 'الباب مقفول! دوّروا على القبر المفقود الأول.',
+          });
+          return;
+        }
+        if (fm.cottageTrapped && !fm.exitKeyFound) {
+          transport.sendToPlayer(player.id, {
+            type: 'room:notice',
+            text: 'الباب اتقفل! ولّعوا الشمعة وحلّوا صور العيلة وطلعوا المفتاح من الخزنة.',
+          });
+          return;
+        }
+      }
+
       const nextOpen = !room.doors[door.id];
       room.doors[door.id] = nextOpen;
+      if (door.id === CEMETERY_GATE_ID && room.gate) {
+        room.gate.open = nextOpen;
+        transport.broadcast(room, { type: 'gate:updated', gate: room.gate });
+      }
+      if (
+        door.id === CEMETERY_HOUSE_DOOR_ID &&
+        nextOpen &&
+        room.forestMission &&
+        room.forestMission.cottageTrapped &&
+        room.forestMission.exitKeyFound
+      ) {
+        const fm = room.forestMission;
+        fm.cottageTrapped = false;
+        fm.cottageEscaped = true;
+        fm.cottageBlackout = false;
+        fm.cottageMonsterSpawnAt = null;
+        fm.stage = 'generators';
+        fm.objectiveAr = FOREST_STAGE_BANNERS_AR.generators;
+        room.nextForestKnockAt = null;
+        const bellman = fm.creatures.find((c) => c.id === 'bellman-1');
+        if (bellman) bellman.active = true;
+        room.nextForestBellAt = now + 4_500;
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          bannerAr: FOREST_STAGE_BANNERS_AR.generators,
+          soundEvent: 'unlock',
+        });
+      }
       if (!nextOpen) {
         for (const p of room.players.values()) {
           if (p.hidingInWardrobeId) continue;
@@ -1324,6 +1561,7 @@ export function handleRoomMessage(
             p.z,
             PLAYER_RADIUS,
             room.doors,
+            p.y,
           );
           p.x = resolved.x;
           p.z = resolved.z;
@@ -1335,14 +1573,259 @@ export function handleRoomMessage(
         doorId: door.id,
         open: nextOpen,
       });
-      emitSoundWave(room, transport, 'door', door.x, 1.0, door.z, 1.0, player.id);
-      notifyMonsterSound(room, transport, door.x, door.z, 0.68, now);
+      emitSoundWave(room, transport, 'door', door.x, doorY + 1.0, door.z, 1.0, player.id);
+      notifyMonsterSound(room, transport, door.x, door.z, 0.68, now, doorY);
+      break;
+    }
+
+    case 'gate:pickup': {
+      if (room.phase !== 'exploring' || !room.gate || room.gate.unlocked) return;
+      if (player.hidingInWardrobeId || player.caught) return;
+      const part = room.gate.parts.find((pt) => pt.id === msg.partId && !pt.collected);
+      if (!part) return;
+      if (Math.hypot(player.x - part.x, player.z - part.z) > 3.2) return;
+
+      part.collected = true;
+      const collectedCount = room.gate.parts.filter((pt) => pt.collected).length;
+      if (collectedCount >= room.gate.parts.length) {
+        room.gate.unlocked = true;
+        room.gate.open = true;
+        room.doors[CEMETERY_GATE_ID] = true;
+        transport.broadcast(room, {
+          type: 'gate:updated',
+          gate: {
+            unlocked: true,
+            open: true,
+            parts: room.gate.parts.map((pt) => ({ ...pt })),
+          },
+        });
+        transport.broadcast(room, {
+          type: 'door:updated',
+          doorId: CEMETERY_GATE_ID,
+          open: true,
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: 'البوابة اتفتحت!',
+        });
+        if (room.forestMission && room.forestMission.stage === 'gate') {
+          room.forestMission.stage = 'lanterns';
+          room.forestMission.objectiveAr = FOREST_STAGE_BANNERS_AR.lanterns;
+          transport.broadcast(room, {
+            type: 'forest:updated',
+            mission: cloneForestMission(room.forestMission),
+            bannerAr: FOREST_STAGE_BANNERS_AR.lanterns,
+            soundEvent: 'unlock',
+          });
+        }
+        emitSoundWave(room, transport, 'door', 0, 1.4, 12.2, 1.0, player.id, true);
+        notifyMonsterSound(room, transport, 0, 12.2, 0.8, now);
+      } else {
+        transport.broadcast(room, {
+          type: 'gate:updated',
+          gate: {
+            unlocked: false,
+            open: false,
+            parts: room.gate.parts.map((pt) => ({ ...pt })),
+          },
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: 'لقيت جزء من مفتاح البوابة! فاضل جزء واحد.',
+        });
+      }
+      break;
+    }
+
+    case 'forest:lightLantern': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm || fm.stage !== 'lanterns') return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      const lantern = fm.lanterns.find((l) => l.id === msg.lanternId && !l.lit);
+      if (!lantern) return;
+      if (Math.hypot(player.x - lantern.x, player.z - lantern.z) > 3.2) return;
+      lantern.lit = true;
+      const litCount = fm.lanterns.filter((l) => l.lit).length;
+      if (litCount >= fm.lanterns.length) {
+        fm.stage = 'missing_grave';
+        fm.objectiveAr = FOREST_STAGE_BANNERS_AR.missing_grave;
+        for (const c of fm.creatures) {
+          if (c.kind === 'wolf') c.active = true;
+        }
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          bannerAr: FOREST_STAGE_BANNERS_AR.missing_grave,
+          soundEvent: 'wolf',
+        });
+      } else {
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          soundEvent: 'lantern',
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: `ولّعتم فانوس (${litCount}/${fm.lanterns.length})`,
+        });
+      }
+      break;
+    }
+
+    case 'forest:readGraveNote': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm) return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      if (Math.hypot(player.x - fm.graveNotePos.x, player.z - fm.graveNotePos.z) > 3.4) return;
+      if (!fm.graveNoteRead) {
+        fm.graveNoteRead = true;
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: `الاسم المكتوب في الورقة: ${fm.missingGraveNameAr}`,
+        });
+      }
+      break;
+    }
+
+    case 'forest:inspectGrave': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm || fm.stage !== 'missing_grave') return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      const idx = Math.floor(msg.graveIndex);
+      const grave = CEMETERY_GRAVES[idx];
+      if (!grave) return;
+      if (Math.hypot(player.x - grave.x, player.z - grave.z) > 3.1) return;
+      if (idx === fm.missingGraveIndex) {
+        fm.missingGraveFound = true;
+        fm.cottageUnlocked = true;
+        fm.stage = 'cottage_enter';
+        fm.objectiveAr = FOREST_STAGE_BANNERS_AR.cottage_enter;
+        room.doors[CEMETERY_HOUSE_DOOR_ID] = true;
+        transport.broadcast(room, {
+          type: 'door:updated',
+          doorId: CEMETERY_HOUSE_DOOR_ID,
+          open: true,
+        });
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          bannerAr: FOREST_STAGE_BANNERS_AR.cottage_enter,
+          soundEvent: 'dig',
+        });
+      } else {
+        transport.sendToPlayer(player.id, {
+          type: 'room:notice',
+          text: 'ده مش القبر المطلوب… كمّلوا تدوير.',
+        });
+      }
+      break;
+    }
+
+    case 'forest:pickupMatches': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm || !fm.cottageTrapped || fm.matchesFound) return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      if (Math.hypot(player.x - fm.matchesPos.x, player.z - fm.matchesPos.z) > 3.2) return;
+      fm.matchesFound = true;
+      transport.broadcast(room, {
+        type: 'forest:updated',
+        mission: cloneForestMission(fm),
+        soundEvent: 'lantern',
+      });
+      transport.broadcast(room, {
+        type: 'room:notice',
+        text: 'لقيتوا علبة الكبريت! ولّعوا الشمعة على الترابيزة.',
+      });
+      break;
+    }
+
+    case 'forest:lightCandle': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm || !fm.cottageTrapped || fm.candleLit) return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      if (!fm.matchesFound) {
+        transport.sendToPlayer(player.id, {
+          type: 'room:notice',
+          text: 'محتاجين علبة الكبريت المتخبية في البيت الأول!',
+        });
+        return;
+      }
+      if (Math.hypot(player.x - CEMETERY_HOUSE_PROPS.candle.x, player.z - CEMETERY_HOUSE_PROPS.candle.z) > 3.2) return;
+      fm.candleLit = true;
+      transport.broadcast(room, {
+        type: 'forest:updated',
+        mission: cloneForestMission(fm),
+        soundEvent: 'candle',
+      });
+      transport.broadcast(room, {
+        type: 'room:notice',
+        text: 'الشمعة ولعت! دلوقتي رتّبوا صور العيلة على الحيطة.',
+      });
+      break;
+    }
+
+    case 'forest:solvePortraits': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm || !fm.cottageTrapped || fm.portraitsSolved) return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      if (Math.hypot(player.x - CEMETERY_HOUSE_PROPS.portraits.x, player.z - CEMETERY_HOUSE_PROPS.portraits.z) > 3.6) return;
+      const order = Array.isArray(msg.order) ? msg.order : [];
+      if (order.length === 3 && order[0] === 0 && order[1] === 1 && order[2] === 2) {
+        fm.portraitsSolved = true;
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          soundEvent: 'portraits',
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: `الصور اترتبت صح! كود الخزنة: ${fm.safeCode}`,
+        });
+      } else {
+        transport.sendToPlayer(player.id, {
+          type: 'room:notice',
+          text: 'ترتيب الصور غلط… رتّبوهم من الأقدم للأحدث.',
+        });
+      }
+      break;
+    }
+
+    case 'forest:openSafe': {
+      const fm = room.forestMission;
+      if (room.phase !== 'exploring' || !fm || !fm.cottageTrapped || fm.safeOpened) return;
+      if (player.caught || player.hidingInWardrobeId) return;
+      if (Math.hypot(player.x - CEMETERY_HOUSE_PROPS.safe.x, player.z - CEMETERY_HOUSE_PROPS.safe.z) > 3.4) return;
+      const cleaned = String(msg.code ?? '').trim();
+      if (cleaned === fm.safeCode) {
+        fm.safeOpened = true;
+        fm.exitKeyFound = true;
+        fm.portraitsSolved = true;
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          soundEvent: 'safe',
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: 'الخزنة اتفتحت وأخدتم مفتاح الباب! اجروا برّا البيت!',
+        });
+      } else {
+        transport.sendToPlayer(player.id, {
+          type: 'room:notice',
+          text: 'الكود غلط! شوفوه بعد ترتيب الصور أو من الشباك.',
+        });
+      }
       break;
     }
 
     case 'wardrobe:toggle': {
       const wardrobe = map.wardrobes.find((w) => w.id === msg.wardrobeId);
       if (!wardrobe) return;
+      const wardrobeY = map.id === 'house' ? getHouseFloorY(wardrobe.floor ?? 0) : 0;
 
       if (player.hidingInWardrobeId === wardrobe.id) {
         player.hidingInWardrobeId = null;
@@ -1362,9 +1845,10 @@ export function handleRoomMessage(
           exitPos.z,
           PLAYER_RADIUS,
           room.doors,
+          wardrobeY,
         );
         player.x = resolved.x;
-        player.y = 0;
+        player.y = wardrobeY;
         player.z = resolved.z;
         player.vx = 0;
         player.vy = 0;
@@ -1390,6 +1874,7 @@ export function handleRoomMessage(
         return;
       }
 
+      if (Math.abs(player.y - wardrobeY) > 2.2) return;
       const dist = Math.hypot(player.x - wardrobe.x, player.z - wardrobe.z);
       if (dist > WARDROBE_INTERACT_DIST + 0.7) return;
 
@@ -1398,7 +1883,7 @@ export function handleRoomMessage(
       room.wardrobesOccupied[wardrobe.id] = player.id;
       const inside = getWardrobeInsidePosition(wardrobe);
       player.x = inside.x;
-      player.y = 0;
+      player.y = wardrobeY;
       player.z = inside.z;
       player.vx = 0;
       player.vy = 0;
@@ -1421,6 +1906,7 @@ export function handleRoomMessage(
       if (room.phase !== 'exploring' || room.brokenProps.has(msg.propId)) return;
       const prop = map.props.find((pr) => pr.id === msg.propId);
       if (!prop) return;
+      if (Math.abs(player.y - prop.y) > 2.4) return;
       if (Math.hypot(player.x - prop.x, player.z - prop.z) > 3.6) return;
       room.brokenProps.add(prop.id);
       player.stats.propsBroken += 1;
@@ -1443,7 +1929,7 @@ export function handleRoomMessage(
         player.id,
         room.activeMode === 'blind_monster' || room.activeMode === 'friday_night',
       );
-      notifyMonsterSound(room, transport, prop.x, prop.z, 0.85, now);
+      notifyMonsterSound(room, transport, prop.x, prop.z, 0.85, now, prop.y);
       break;
     }
 
@@ -1514,6 +2000,7 @@ export function handleRoomMessage(
       if (room.phase !== 'exploring') return;
       const key = room.keys.find((k) => k.id === msg.keyId && !k.collected);
       if (!key) return;
+      if (Math.abs(player.y - key.y) > 2.4) return;
       if (Math.hypot(player.x - key.x, player.z - key.z) > 3.2) return;
       key.collected = true;
       room.keysCollected += 1;
@@ -1533,6 +2020,7 @@ export function handleRoomMessage(
       if (room.phase !== 'exploring') return;
       const gen = room.generators.find((g) => g.id === msg.generatorId);
       if (!gen || gen.on) return;
+      if (Math.abs(player.y) > 2.2) return;
       if (Math.hypot(player.x - gen.x, player.z - gen.z) > 3.2) return;
       gen.on = true;
       room.generatorsOn += 1;
@@ -1545,6 +2033,21 @@ export function handleRoomMessage(
         required: room.generatorsRequired,
         exitUnlocked,
       });
+      if (
+        room.forestMission &&
+        room.forestMission.stage === 'generators' &&
+        room.generatorsOn >= room.generatorsRequired
+      ) {
+        room.forestMission.stage = 'escape';
+        room.forestMission.objectiveAr = FOREST_STAGE_BANNERS_AR.escape;
+        room.exitUnlocked = true;
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(room.forestMission),
+          bannerAr: FOREST_STAGE_BANNERS_AR.escape,
+          soundEvent: 'unlock',
+        });
+      }
       emitSoundWave(room, transport, 'door', gen.x, 1.0, gen.z, 1.0, player.id);
       break;
     }
@@ -1658,15 +2161,16 @@ export function handleRoomMessage(
           transport,
           'door',
           player.x,
-          1.0,
+          player.y + 1.0,
           player.z,
           1.0,
           player.id,
           true,
         );
-        notifyMonsterSound(room, transport, player.x, player.z, 1.0, now);
+        notifyMonsterSound(room, transport, player.x, player.z, 1.0, now, player.y);
       } else if (player.tool === 'pan' && room.monster.active) {
         if (
+          Math.abs(player.y - room.monster.y) <= 2.2 &&
           Math.hypot(player.x - room.monster.x, player.z - room.monster.z) <= 3.4
         ) {
           room.monster.state = 'stunned';
@@ -1678,6 +2182,7 @@ export function handleRoomMessage(
         }
       } else if (player.tool === 'water_gun' && room.monster.active) {
         if (
+          Math.abs(player.y - room.monster.y) <= 2.2 &&
           Math.hypot(player.x - room.monster.x, player.z - room.monster.z) <= 5.6
         ) {
           room.monster.slowUntil = now + 4000;
@@ -1697,6 +2202,7 @@ export function handleRoomMessage(
         (t) => t.id === msg.pickupId && t.available,
       );
       if (!pickup) return;
+      if (Math.abs(player.y) > 2.2) return;
       if (Math.hypot(player.x - pickup.x, player.z - pickup.z) > 3.0) return;
       const maxC = TOOL_MAX_CHARGES[player.tool];
       if (player.toolCharges >= maxC) {
@@ -1725,6 +2231,7 @@ export function handleRoomMessage(
       if (player.id !== room.seekerId) return;
       const target = room.players.get(msg.targetId);
       if (!target || target.id === player.id || target.found) return;
+      if (Math.abs(player.y - target.y) > 2.2) return;
       if (Math.hypot(player.x - target.x, player.z - target.z) > 3.2) return;
       target.found = true;
       releasePlayerWardrobe(room, target, transport, now);
@@ -1753,6 +2260,13 @@ export function handleRoomMessage(
 
     case 'exit:escape': {
       if (room.phase !== 'exploring') return;
+      if (room.forestMission && room.forestMission.stage !== 'escape') {
+        transport.sendToPlayer(player.id, {
+          type: 'room:notice',
+          text: 'كمّلوا مهمات الغابة الأول عشان تفتح بوابة ورا الكوخ!',
+        });
+        return;
+      }
       if (!room.exitUnlocked) {
         transport.sendToPlayer(player.id, {
           type: 'room:notice',
@@ -1763,6 +2277,7 @@ export function handleRoomMessage(
         });
         return;
       }
+      if (Math.abs(player.y) > 2.2) return;
       if (Math.hypot(player.x - map.exitDoor.x, player.z - map.exitDoor.z) > 4.2) {
         return;
       }
@@ -1912,10 +2427,175 @@ export function stepRoomTick(
   const monsterMoved = stepMonsterAI(room, map, dt, transport, now);
   if (monsterMoved) anyChanged = true;
 
+  if (room.phase === 'exploring' && room.behindYou && room.behindYou.active) {
+    const res = stepBehindYouMonster(
+      room.behindYou,
+      map,
+      Array.from(room.players.values()),
+      room.doors,
+      dt,
+      now,
+    );
+    if (res.changed) anyChanged = true;
+    if (res.warned) {
+      transport.broadcast(room, {
+        type: 'extraMonster:warning',
+        x: room.behindYou.x,
+        y: room.behindYou.y,
+        z: room.behindYou.z,
+        nameAr: room.behindYou.nameAr,
+      });
+    }
+    if (res.caughtPlayerId) {
+      const victim = room.players.get(res.caughtPlayerId);
+      if (victim && !victim.caught) {
+        victim.caught = true;
+        victim.moving = false;
+        victim.sprinting = false;
+        transport.broadcast(room, {
+          type: 'player:updated',
+          player: toPlayerSnapshot(victim, now),
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: `الواقف وراك مسك ${victim.name}!`,
+        });
+        const alive = Array.from(room.players.values()).filter((pl) => !pl.caught);
+        if (alive.length === 0) {
+          endRound(room, 'الواقف وراك مسك كل اللاعبين!', false, transport, now);
+        }
+      }
+    }
+  }
+
+  // Extended forest mission tick logic (cottage trap slam, knocks, 60s monster, wolves, bell-man)
+  if (room.phase === 'exploring' && room.forestMission) {
+    const fm = room.forestMission;
+    if (fm.stage === 'cottage_enter') {
+      const entered = Array.from(room.players.values()).some(
+        (pl) => !pl.caught && isInsideCemeteryHouse(pl.x, pl.z, 0.35),
+      );
+      if (entered) {
+        fm.stage = 'cottage_trap';
+        fm.cottageTrapped = true;
+        fm.cottageBlackout = true;
+        fm.cottageMonsterSpawnAt = now + 60_000;
+        fm.objectiveAr = FOREST_STAGE_BANNERS_AR.cottage_trap;
+        room.doors[CEMETERY_HOUSE_DOOR_ID] = false;
+        room.nextForestKnockAt = now + 6_500;
+        transport.broadcast(room, {
+          type: 'door:updated',
+          doorId: CEMETERY_HOUSE_DOOR_ID,
+          open: false,
+        });
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          bannerAr: FOREST_STAGE_BANNERS_AR.cottage_trap,
+          soundEvent: 'slam',
+        });
+      }
+    }
+
+    if (fm.cottageTrapped) {
+      if (room.nextForestKnockAt !== null && now >= room.nextForestKnockAt) {
+        room.nextForestKnockAt = now + 7_000 + Math.floor(Math.random() * 4_500);
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          soundEvent: 'knock',
+        });
+      }
+      if (
+        !fm.cottageMonsterSpawned &&
+        fm.cottageMonsterSpawnAt !== null &&
+        now >= fm.cottageMonsterSpawnAt &&
+        isMonsterAllowed(room)
+      ) {
+        fm.cottageMonsterSpawned = true;
+        fm.cottageMonsterSpawnAt = null;
+        room.monster.active = true;
+        room.monster.x = 8.5;
+        room.monster.y = 0;
+        room.monster.z = -0.85;
+        room.monster.targetX = 8.5;
+        room.monster.targetY = 0;
+        room.monster.targetZ = 1.6;
+        room.monster.state = 'alert';
+        room.monster.alertUntil = now + 1200;
+        anyChanged = true;
+        transport.broadcast(room, {
+          type: 'forest:updated',
+          mission: cloneForestMission(fm),
+          soundEvent: 'wolf',
+        });
+        transport.broadcast(room, {
+          type: 'room:notice',
+          text: 'في حاجة دخلت البيت الصغير! استخبوا في الدولاب!',
+        });
+      }
+    }
+
+    let creaturesMoved = false;
+    for (const c of fm.creatures) {
+      if (!c.active) continue;
+      if (now < c.patrolWaitUntil) {
+        c.speed = 0;
+        continue;
+      }
+      const dx = c.targetX - c.x;
+      const dz = c.targetZ - c.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 0.7) {
+        c.speed = 0;
+        c.patrolWaitUntil = now + 1100;
+        if (c.kind === 'wolf') {
+          c.targetX = (Math.random() - 0.5) * 26;
+          c.targetZ = -4 + Math.random() * 14;
+        } else {
+          c.targetX = -14 + Math.random() * 26;
+          c.targetZ = -18 + Math.random() * 12;
+        }
+        // Keep targets outside cemetery house
+        if (isInsideCemeteryHouse(c.targetX, c.targetZ, -0.8)) {
+          c.targetX = -3.0;
+          c.targetZ = 6.0;
+        }
+      } else {
+        const moveSpd = c.kind === 'wolf' ? 2.15 : 1.35;
+        const step = Math.min(dist, moveSpd * dt);
+        c.x += (dx / dist) * step;
+        c.z += (dz / dist) * step;
+        c.yaw = Math.atan2(dx, dz);
+        c.speed = moveSpd;
+        creaturesMoved = true;
+      }
+    }
+
+    if (
+      fm.creatures.some((c) => c.kind === 'bellman' && c.active) &&
+      room.nextForestBellAt !== null &&
+      now >= room.nextForestBellAt
+    ) {
+      room.nextForestBellAt = now + 8_500;
+      transport.broadcast(room, {
+        type: 'forest:updated',
+        mission: cloneForestMission(fm),
+        soundEvent: 'bell',
+      });
+    } else if (creaturesMoved && now % 150 < 40) {
+      transport.broadcast(room, {
+        type: 'forest:updated',
+        mission: cloneForestMission(fm),
+      });
+    }
+  }
+
   if (anyChanged) {
     const mSnap = toMonsterSnapshot(room.monster);
     if (mSnap) {
       room.monster.lastBroadcastX = room.monster.x;
+      room.monster.lastBroadcastY = room.monster.y;
       room.monster.lastBroadcastZ = room.monster.z;
       room.monster.lastBroadcastState = room.monster.state;
     }
@@ -1927,6 +2607,7 @@ export function stepRoomTick(
       t: now,
       players,
       monster: mSnap,
+      extraMonster: toExtraMonsterSnapshot(room.behindYou),
     });
   }
 }

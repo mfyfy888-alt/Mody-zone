@@ -27,6 +27,7 @@ import {
 import { MobileControls } from './components/MobileControls';
 import { ModyZoneLogo } from './components/ModyZoneLogo';
 import { EndRoundModal } from './components/ReplayModal';
+import { ToolsCatalogModal } from './components/ToolsCatalogModal';
 import {
   HorrorViewport,
   type HudTelemetry,
@@ -43,6 +44,15 @@ import {
   type NoteDef,
 } from './shared/maps';
 import {
+  CEMETERY_HOUSE_BOUNDS,
+  CEMETERY_HOUSE_PROPS,
+  FOREST_PORTRAIT_CARDS,
+  getForestArrowTarget,
+  getForestStageSummaryAr,
+  type ForestMissionState,
+} from './shared/forestMission';
+import { CEMETERY_GATE_ID, CEMETERY_GRAVES } from './shared/maps/forest';
+import {
   MODE_SELECTION_OPTIONS,
   getModeDefinition,
   type GameModeId,
@@ -52,6 +62,7 @@ import {
   DEFENSE_TOOLS,
   EMOTE_LIST,
   MAX_PLAYERS,
+  type CemeteryGateState,
   type DefenseToolId,
   type EmoteId,
   type EndRoundSummary,
@@ -102,6 +113,8 @@ export default function App() {
   const [mapId, setMapId] = useState<MapId>('house');
   const [toolsEnabled, setToolsEnabled] = useState(true);
   const [monsterEnabled, setMonsterEnabled] = useState(true);
+  const [extraMonstersEnabled, setExtraMonstersEnabled] = useState(true);
+  const [toolsCatalogOpen, setToolsCatalogOpen] = useState(false);
   const [selectedTool, setSelectedTool] = useState<DefenseToolId>(() => {
     try {
       const saved = localStorage.getItem('mody_zone_tool');
@@ -125,6 +138,14 @@ export default function App() {
   const [generatorsRequired, setGeneratorsRequired] = useState(0);
   const [exitUnlocked, setExitUnlocked] = useState(false);
   const [puzzles, setPuzzles] = useState<PuzzlePublicState[]>([]);
+  const [gate, setGate] = useState<CemeteryGateState | null>(null);
+  const [forestMission, setForestMission] = useState<ForestMissionState | null>(null);
+  const [forestBanner, setForestBanner] = useState<string | null>(null);
+  const [graveNoteModalOpen, setGraveNoteModalOpen] = useState(false);
+  const [portraitsModalOpen, setPortraitsModalOpen] = useState(false);
+  const [portraitPickOrder, setPortraitPickOrder] = useState<number[]>([]);
+  const [safeModalOpen, setSafeModalOpen] = useState(false);
+  const [safeCodeInput, setSafeCodeInput] = useState('');
   const [seekerId, setSeekerId] = useState<string | null>(null);
   const [hideSeekPhase, setHideSeekPhase] = useState<'hiding' | 'seeking' | null>(null);
   const [endSummary, setEndSummary] = useState<EndRoundSummary | null>(null);
@@ -145,6 +166,7 @@ export default function App() {
   const [songPlaying, setSongPlaying] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
+  const forestBannerTimerRef = useRef<number | null>(null);
   const mirrorTimerRef = useRef<number | null>(null);
   const createTimerRef = useRef<number | null>(null);
   const createTapStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -162,7 +184,9 @@ export default function App() {
     activeMode: 'classic',
     toolsEnabled: true,
     monsterEnabled: true,
+    extraMonstersEnabled: true,
     monster: null,
+    extraMonster: null,
     monsterScareUntil: 0,
     blackout: false,
     blindVisionPreview: false,
@@ -176,6 +200,8 @@ export default function App() {
     generators: [],
     toolPickups: [],
     puzzles: [],
+    gate: null,
+    forestMission: null,
     exitUnlocked: false,
     seekerId: null,
     latestServerSelf: null,
@@ -350,9 +376,13 @@ export default function App() {
     const safeGenerators = Array.isArray(snapshot.generators) ? [...snapshot.generators] : [];
     const safeToolPickups = Array.isArray(snapshot.toolPickups) ? [...snapshot.toolPickups] : [];
     const safePuzzles = Array.isArray(snapshot.puzzles) ? [...snapshot.puzzles] : [];
+    const safeGate = snapshot.gate ?? null;
+    const safeForestMission = snapshot.forestMission ?? null;
     const safeToolsEnabled = snapshot.toolsEnabled ?? true;
     const safeMonsterEnabled = snapshot.monsterEnabled ?? true;
+    const safeExtraMonstersEnabled = snapshot.extraMonstersEnabled ?? true;
     const safeMonster = snapshot.monster ?? null;
+    const safeExtraMonster = snapshot.extraMonster ?? null;
     const safeBlackout = Boolean(snapshot.blackout);
     const safeExitUnlocked = Boolean(snapshot.exitUnlocked);
     const safeSeekerId = snapshot.seekerId ?? null;
@@ -364,7 +394,9 @@ export default function App() {
     syncRef.current.activeMode = safeActiveMode;
     syncRef.current.toolsEnabled = safeToolsEnabled;
     syncRef.current.monsterEnabled = safeMonsterEnabled;
+    syncRef.current.extraMonstersEnabled = safeExtraMonstersEnabled;
     syncRef.current.monster = safeMonster;
+    syncRef.current.extraMonster = safeExtraMonster;
     syncRef.current.monsterScareUntil = 0;
     syncRef.current.blackout = safeBlackout;
     syncRef.current.players = safePlayers;
@@ -376,6 +408,8 @@ export default function App() {
     syncRef.current.generators = safeGenerators;
     syncRef.current.toolPickups = safeToolPickups;
     syncRef.current.puzzles = safePuzzles;
+    syncRef.current.gate = safeGate;
+    syncRef.current.forestMission = safeForestMission;
     syncRef.current.exitUnlocked = safeExitUnlocked;
     syncRef.current.seekerId = safeSeekerId;
     syncRef.current.snapshotBuffer = [];
@@ -395,6 +429,7 @@ export default function App() {
     setMapId(safeMapId);
     setToolsEnabled(safeToolsEnabled);
     setMonsterEnabled(safeMonsterEnabled);
+    setExtraMonstersEnabled(safeExtraMonstersEnabled);
     setBlackout(safeBlackout);
     setKeysCollected(typeof snapshot.keysCollected === 'number' ? snapshot.keysCollected : 0);
     setKeysRequired(typeof snapshot.keysRequired === 'number' ? snapshot.keysRequired : 0);
@@ -402,6 +437,8 @@ export default function App() {
     setGeneratorsRequired(typeof snapshot.generatorsRequired === 'number' ? snapshot.generatorsRequired : 0);
     setExitUnlocked(safeExitUnlocked);
     setPuzzles(safePuzzles);
+    setGate(safeGate);
+    setForestMission(safeForestMission);
     setSeekerId(safeSeekerId);
     setHideSeekPhase(safeHideSeekPhase);
     setEndSummary(safeEndSummary);
@@ -509,6 +546,18 @@ export default function App() {
         case 'room:monsterEnabledUpdated':
           setMonsterEnabled(msg.enabled);
           syncRef.current.monsterEnabled = msg.enabled;
+          break;
+
+        case 'room:extraMonstersEnabledUpdated':
+          setExtraMonstersEnabled(msg.enabled);
+          syncRef.current.extraMonstersEnabled = msg.enabled;
+          break;
+
+        case 'extraMonster:warning':
+          soundEngine.playBehindYouWarning(msg.x, msg.y + 1.2, msg.z);
+          setToastMsg(`${msg.nameAr} وراك! بص عليه أو اجري!`);
+          if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2400);
           break;
 
         case 'monster:alert':
@@ -632,6 +681,9 @@ export default function App() {
           if (msg.monster !== undefined) {
             syncRef.current.monster = msg.monster;
           }
+          if (msg.extraMonster !== undefined) {
+            syncRef.current.extraMonster = msg.extraMonster;
+          }
 
           // Update authoritative self snapshot for reconciliation
           const myId = syncRef.current.selfId;
@@ -654,10 +706,78 @@ export default function App() {
         }
 
         case 'door:updated': {
+          const prevOpen = Boolean(syncRef.current.doors[msg.doorId]);
           syncRef.current.doors[msg.doorId] = msg.open;
           const door = getMapDefinition(syncRef.current.mapId).doors.find((d) => d.id === msg.doorId);
           if (door) {
-            soundEngine.playDoor(door.x, 1.2, door.z, msg.open);
+            if (msg.doorId === CEMETERY_GATE_ID && msg.open && !prevOpen) {
+              soundEngine.playGateCreak(door.x, 1.4, door.z);
+            } else {
+              soundEngine.playDoor(door.x, 1.2, door.z, msg.open);
+            }
+          }
+          break;
+        }
+
+        case 'gate:updated': {
+          syncRef.current.gate = msg.gate;
+          setGate(msg.gate);
+          soundEngine.playKeyPickup();
+          break;
+        }
+
+        case 'forest:updated': {
+          syncRef.current.forestMission = msg.mission;
+          setForestMission(msg.mission);
+          if (msg.mission.portraitsSolved) {
+            setPortraitsModalOpen(false);
+          }
+          if (msg.mission.safeOpened) {
+            setSafeModalOpen(false);
+            setSafeCodeInput('');
+          }
+          if (msg.bannerAr) {
+            setForestBanner(msg.bannerAr);
+            if (forestBannerTimerRef.current !== null) {
+              window.clearTimeout(forestBannerTimerRef.current);
+            }
+            forestBannerTimerRef.current = window.setTimeout(() => {
+              setForestBanner(null);
+            }, 4600);
+          }
+          if (msg.soundEvent) {
+            const cx = CEMETERY_HOUSE_BOUNDS.doorX;
+            const cz = CEMETERY_HOUSE_BOUNDS.doorZ;
+            switch (msg.soundEvent) {
+              case 'slam':
+                soundEngine.playDoorSlam(cx, 1.4, cz);
+                break;
+              case 'knock':
+                soundEngine.playCeilingKnock(8.5, 3.6, 0.5);
+                break;
+              case 'bell': {
+                const bell = msg.mission.creatures.find((c) => c.kind === 'bellman');
+                soundEngine.playBellChime(bell?.x ?? 0, 1.5, bell?.z ?? -14);
+                break;
+              }
+              case 'wolf': {
+                const wolf = msg.mission.creatures.find((c) => c.kind === 'wolf');
+                soundEngine.playWolfGrowl(wolf?.x ?? -6, 0.8, wolf?.z ?? 4);
+                break;
+              }
+              case 'lantern':
+              case 'candle':
+                soundEngine.playMatchLight(CEMETERY_HOUSE_PROPS.candle.x, 1.0, CEMETERY_HOUSE_PROPS.candle.z);
+                break;
+              case 'dig':
+                soundEngine.playKeyPickup();
+                break;
+              case 'portraits':
+              case 'safe':
+              case 'unlock':
+                soundEngine.playSafeUnlock(CEMETERY_HOUSE_PROPS.safe.x, 1.0, CEMETERY_HOUSE_PROPS.safe.z);
+                break;
+            }
           }
           break;
         }
@@ -900,6 +1020,10 @@ export default function App() {
     socketRef.current?.send({ type: 'room:setMonsterEnabled', enabled: !monsterEnabled });
   };
 
+  const handleToggleExtraMonstersEnabled = () => {
+    socketRef.current?.send({ type: 'room:setExtraMonstersEnabled', enabled: !extraMonstersEnabled });
+  };
+
   const handleCreateRoom = () => {
     const now = Date.now();
     if (now - lastCreateTriggerRef.current < 450) return;
@@ -1104,7 +1228,9 @@ export default function App() {
       activeMode: 'classic',
       toolsEnabled: true,
       monsterEnabled: true,
+      extraMonstersEnabled: true,
       monster: null,
+      extraMonster: null,
       monsterScareUntil: 0,
       blackout: false,
       blindVisionPreview: false,
@@ -1118,6 +1244,8 @@ export default function App() {
       generators: [],
       toolPickups: [],
       puzzles: [],
+      gate: null,
+      forestMission: null,
       exitUnlocked: false,
       seekerId: null,
       latestServerSelf: null,
@@ -1137,6 +1265,14 @@ export default function App() {
     setGeneratorsRequired(0);
     setExitUnlocked(false);
     setPuzzles([]);
+    setGate(null);
+    setForestMission(null);
+    setForestBanner(null);
+    setGraveNoteModalOpen(false);
+    setPortraitsModalOpen(false);
+    setPortraitPickOrder([]);
+    setSafeModalOpen(false);
+    setSafeCodeInput('');
     setSeekerId(null);
     setHideSeekPhase(null);
     setEndSummary(null);
@@ -1227,6 +1363,41 @@ export default function App() {
 
   const handleTriggerPuzzlePart = useCallback((puzzleId: string, partId: string) => {
     socketRef.current?.send({ type: 'puzzle:part', puzzleId, partId });
+  }, []);
+
+  const handleGatePickup = useCallback((partId: string) => {
+    socketRef.current?.send({ type: 'gate:pickup', partId });
+  }, []);
+
+  const handleForestLightLantern = useCallback((lanternId: string) => {
+    socketRef.current?.send({ type: 'forest:lightLantern', lanternId });
+  }, []);
+
+  const handleForestReadGraveNote = useCallback(() => {
+    socketRef.current?.send({ type: 'forest:readGraveNote' });
+    setGraveNoteModalOpen(true);
+  }, []);
+
+  const handleForestInspectGrave = useCallback((graveIndex: number) => {
+    socketRef.current?.send({ type: 'forest:inspectGrave', graveIndex });
+  }, []);
+
+  const handleForestPickupMatches = useCallback(() => {
+    socketRef.current?.send({ type: 'forest:pickupMatches' });
+  }, []);
+
+  const handleForestLightCandle = useCallback(() => {
+    socketRef.current?.send({ type: 'forest:lightCandle' });
+  }, []);
+
+  const handleForestOpenPortraits = useCallback(() => {
+    setPortraitPickOrder([]);
+    setPortraitsModalOpen(true);
+  }, []);
+
+  const handleForestOpenSafe = useCallback(() => {
+    setSafeCodeInput('');
+    setSafeModalOpen(true);
   }, []);
 
   const handleEscapeExit = useCallback(() => {
@@ -1330,6 +1501,14 @@ export default function App() {
         onPickupTool={handlePickupTool}
         onOpenPuzzle={handleOpenPuzzle}
         onTriggerPuzzlePart={handleTriggerPuzzlePart}
+        onGatePickup={handleGatePickup}
+        onForestLightLantern={handleForestLightLantern}
+        onForestReadGraveNote={handleForestReadGraveNote}
+        onForestInspectGrave={handleForestInspectGrave}
+        onForestPickupMatches={handleForestPickupMatches}
+        onForestLightCandle={handleForestLightCandle}
+        onForestOpenPortraits={handleForestOpenPortraits}
+        onForestOpenSafe={handleForestOpenSafe}
         onEscapeExit={handleEscapeExit}
         onTagPlayer={handleTagPlayer}
         onBananaSlip={handleBananaSlip}
@@ -1441,6 +1620,14 @@ export default function App() {
                 className="touch-btn w-full cursor-pointer bg-amber-700 py-3.5 text-sm font-bold text-stone-50 transition-colors hover:bg-amber-600 active:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {creatingRoom ? 'جاري الاتصال وإنشاء الأوضة...' : 'إنشاء أوضة جديدة'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setToolsCatalogOpen(true)}
+                className="touch-btn w-full cursor-pointer border border-amber-600/50 bg-[#171412] py-2.5 text-sm font-bold text-amber-200 transition-colors hover:border-amber-400 hover:bg-amber-950/50"
+              >
+                الأدوات
               </button>
 
               {errorMsg && (
@@ -1651,6 +1838,17 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        onClick={handleToggleExtraMonstersEnabled}
+                        className={`border px-2 py-0.5 text-[11px] transition-colors ${
+                          extraMonstersEnabled
+                            ? 'border-amber-500/60 bg-amber-950/60 text-amber-100'
+                            : 'border-stone-700 bg-stone-900 text-stone-400'
+                        }`}
+                      >
+                        <span>{extraMonstersEnabled ? 'الواقف وراك شغال' : 'الواقف وراك مقفول'}</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={handleToggleToolsEnabled}
                         className={`flex items-center gap-1 border px-2 py-0.5 text-[11px] transition-colors ${
                           toolsEnabled
@@ -1665,6 +1863,8 @@ export default function App() {
                   ) : (
                     <>
                       <span>{monsterEnabled ? 'الزحّاف شغال' : 'الزحّاف مقفول'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{extraMonstersEnabled ? 'الواقف وراك شغال' : 'الواقف وراك مقفول'}</span>
                       <span aria-hidden="true">·</span>
                       <span>{toolsEnabled ? 'الأدوات شغالة' : 'الأدوات مقفولة'}</span>
                     </>
@@ -1814,6 +2014,40 @@ export default function App() {
                   <span className="tabular-nums">{generatorsOn}/{generatorsRequired}</span>
                 </span>
               )}
+              {mapId === 'forest' && forestMission ? (() => {
+                const arrowTarget = getForestArrowTarget(
+                  forestMission,
+                  syncRef.current.generators,
+                  gate?.parts ?? [],
+                  CEMETERY_GRAVES,
+                );
+                let relDeg = 0;
+                if (arrowTarget && selfPlayer) {
+                  const worldAng = Math.atan2(arrowTarget.x - selfPlayer.x, -(arrowTarget.z - selfPlayer.z));
+                  relDeg = ((worldAng + selfPlayer.yaw) * 180) / Math.PI;
+                }
+                return (
+                  <span className="flex items-center gap-1.5 rounded border border-amber-400/70 bg-amber-950/90 px-2 py-0.5 text-[11px] font-bold text-amber-100">
+                    {arrowTarget && (
+                      <span
+                        className="inline-block text-xs text-amber-300 transition-transform"
+                        style={{ transform: `rotate(${relDeg.toFixed(0)}deg)` }}
+                        aria-hidden="true"
+                      >
+                        ▲
+                      </span>
+                    )}
+                    <span>{getForestStageSummaryAr(forestMission)}</span>
+                  </span>
+                );
+              })() : mapId === 'forest' && gate && !gate.unlocked ? (
+                <span className="flex items-center gap-1 rounded border border-amber-400/70 bg-amber-950/85 px-1.5 py-0.5 text-[11px] font-bold text-amber-100">
+                  <KeyRound className="h-3 w-3" />
+                  <span>
+                    افتحوا البوابة ({gate.parts.filter((p) => p.collected).length}/{gate.parts.length})
+                  </span>
+                </span>
+              ) : null}
               {exitUnlocked && (
                 <span className="rounded border border-emerald-400/60 bg-emerald-950/80 px-1.5 py-0.5 text-[11px] font-bold text-emerald-200">
                   باب الخروج مفتوح
@@ -2312,6 +2546,151 @@ export default function App() {
             </div>
           )}
 
+          {forestBanner && (
+            <div className="pointer-events-none fixed left-1/2 top-20 z-40 w-[92%] max-w-lg -translate-x-1/2 border-2 border-amber-500/80 bg-[#120d08]/95 px-5 py-3 text-center shadow-2xl">
+              <div className="text-base font-extrabold tracking-wide text-amber-200 sm:text-lg">
+                {forestBanner}
+              </div>
+            </div>
+          )}
+
+          {graveNoteModalOpen && forestMission && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
+              <div className="w-full max-w-sm border border-amber-500/60 bg-[#18130e] p-5 text-center shadow-2xl">
+                <div className="mb-2 text-xs font-bold text-amber-400">ورقة عند المقابر</div>
+                <div className="mb-3 text-sm text-stone-300">المفتاح مدفون تحت قبر:</div>
+                <div className="mb-5 border border-amber-500/40 bg-black/40 py-3 text-2xl font-extrabold text-amber-200">
+                  {forestMission.missingGraveNameAr}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGraveNoteModalOpen(false)}
+                  className="w-full border border-amber-500/70 bg-amber-900/60 py-2.5 text-sm font-bold text-amber-100"
+                >
+                  حفظت الاسم
+                </button>
+              </div>
+            </div>
+          )}
+
+          {portraitsModalOpen && forestMission && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4">
+              <div className="w-full max-w-md border border-amber-500/60 bg-[#151210] p-5 shadow-2xl">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="text-sm font-extrabold text-amber-200">رتّب صور العيلة من الأقدم للأحدث</span>
+                  <button
+                    type="button"
+                    onClick={() => setPortraitsModalOpen(false)}
+                    className="p-1 text-stone-400 hover:text-stone-100"
+                    aria-label="إغلاق"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="mb-4 grid grid-cols-1 gap-2.5">
+                  {[FOREST_PORTRAIT_CARDS[2], FOREST_PORTRAIT_CARDS[0], FOREST_PORTRAIT_CARDS[1]].map((card) => {
+                    const pos = portraitPickOrder.indexOf(card.index);
+                    return (
+                      <button
+                        key={card.index}
+                        type="button"
+                        onClick={() => {
+                          if (pos !== -1) return;
+                          const next = [...portraitPickOrder, card.index];
+                          setPortraitPickOrder(next);
+                          if (next.length === 3) {
+                            socketRef.current?.send({ type: 'forest:solvePortraits', order: next });
+                            window.setTimeout(() => setPortraitPickOrder([]), 350);
+                          }
+                        }}
+                        className={`flex items-center justify-between border px-3 py-2.5 text-right transition-colors ${
+                          pos !== -1
+                            ? 'border-amber-400 bg-amber-900/50 text-amber-100'
+                            : 'border-stone-700 bg-black/45 text-stone-200 hover:border-amber-600/70'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-sm font-bold">{card.titleAr}</div>
+                          <div className="text-[11px] text-stone-400">{card.hintAr}</div>
+                        </div>
+                        <span className="font-mono-code text-xs text-amber-300">
+                          {pos !== -1 ? `#${pos + 1}` : card.yearLabel}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between gap-2 text-xs text-stone-400">
+                  <span>التلميح: الأقدم 1932 ثم 1964 ثم 1991</span>
+                  <button
+                    type="button"
+                    onClick={() => setPortraitPickOrder([])}
+                    className="border border-stone-600 px-3 py-1 text-stone-200"
+                  >
+                    إعادة
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {safeModalOpen && forestMission && (
+            <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4">
+              <div className="w-full max-w-xs border border-stone-600 bg-[#141518] p-5 text-center shadow-2xl">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-sm font-extrabold text-amber-200">خزنة البيت الصغير</span>
+                  <button
+                    type="button"
+                    onClick={() => setSafeModalOpen(false)}
+                    className="p-1 text-stone-400 hover:text-stone-100"
+                    aria-label="إغلاق"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="mb-3 font-mono-code border border-amber-500/40 bg-black/60 py-2.5 text-2xl tracking-[0.35em] text-amber-300" dir="ltr">
+                  {safeCodeInput.padEnd(4, '•')}
+                </div>
+                {forestMission.portraitsSolved && (
+                  <div className="mb-2 text-xs font-bold text-emerald-300">
+                    الكود: <span className="font-mono-code">{forestMission.safeCode}</span>
+                  </div>
+                )}
+                <div className="mb-3 grid grid-cols-3 gap-1.5" dir="ltr">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '✓'].map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => {
+                        if (k === 'C') {
+                          setSafeCodeInput('');
+                        } else if (k === '✓') {
+                          if (safeCodeInput.length === 4) {
+                            socketRef.current?.send({ type: 'forest:openSafe', code: safeCodeInput });
+                          }
+                        } else if (safeCodeInput.length < 4) {
+                          setSafeCodeInput((prev) => prev + k);
+                        }
+                      }}
+                      className={`border py-2.5 text-sm font-bold ${
+                        k === '✓'
+                          ? 'border-emerald-500/70 bg-emerald-900/60 text-emerald-100'
+                          : k === 'C'
+                            ? 'border-red-500/60 bg-red-950/60 text-red-100'
+                            : 'border-stone-700 bg-black/50 text-stone-100'
+                      }`}
+                    >
+                      {k}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-[11px] text-stone-400">
+                  الكود مكتوب على الحيطة وجاهز لصحابك من الشباك!
+                </div>
+              </div>
+            </div>
+          )}
+
           {connStatus !== 'connected' && (
             <div className="pointer-events-none fixed left-1/2 top-16 z-30 -translate-x-1/2 border border-amber-600/70 bg-[#1a1308]/92 px-4 py-2 text-xs text-amber-200">
               انقطع الاتصال — جاري الرجوع لنفس الأوضة...
@@ -2340,6 +2719,10 @@ export default function App() {
           onRestart={handleRestartRound}
           onLeave={handleLeaveRoom}
         />
+      )}
+      {/* TOOLS & KEYS 3D SHOWCASE */}
+      {toolsCatalogOpen && (
+        <ToolsCatalogModal onClose={() => setToolsCatalogOpen(false)} />
       )}
     </div>
   );

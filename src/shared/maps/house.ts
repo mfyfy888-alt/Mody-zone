@@ -16,6 +16,16 @@ import {
   WALLS,
   WARDROBES,
 } from '../houseMap.ts';
+import {
+  UPPER_DOOR_HEADERS,
+  UPPER_DOORS,
+  UPPER_FURNITURE,
+  UPPER_PROPS,
+  UPPER_ROOMS,
+  UPPER_SCONCES,
+  UPPER_WALLS,
+  UPPER_WARDROBES,
+} from '../houseFloors.ts';
 import type { MapDefinition } from './types.ts';
 
 export const houseMap: MapDefinition = {
@@ -26,13 +36,13 @@ export const houseMap: MapDefinition = {
   halfD: HOUSE_HALF_D,
   wallHeight: WALL_HEIGHT,
   wallThickness: WALL_THICKNESS,
-  rooms: ROOMS,
-  walls: WALLS,
-  doors: DOORS,
-  doorHeaders: DOOR_HEADERS,
-  wardrobes: WARDROBES,
-  furniture: FURNITURE,
-  sconces: WALL_SCONCES,
+  rooms: [...ROOMS, ...UPPER_ROOMS],
+  walls: [...WALLS, ...UPPER_WALLS],
+  doors: [...DOORS, ...UPPER_DOORS],
+  doorHeaders: [...DOOR_HEADERS, ...UPPER_DOOR_HEADERS],
+  wardrobes: [...WARDROBES, ...UPPER_WARDROBES],
+  furniture: [...FURNITURE, ...UPPER_FURNITURE],
+  sconces: [...WALL_SCONCES, ...UPPER_SCONCES],
   mirrors: [
     { id: 'm-foyer', x: 5.75, y: 1.65, z: 9.2, width: 1.15, height: 1.55, rotY: -Math.PI / 2 },
     { id: 'm-bedroom', x: -13.0, y: 1.65, z: -4.22, width: 1.1, height: 1.45, rotY: Math.PI },
@@ -47,6 +57,7 @@ export const houseMap: MapDefinition = {
     { id: 'p-kit-bot', kind: 'bottle', material: 'glass', x: -15.1, y: 0.92, z: 2.8, labelAr: 'برطمان' },
     { id: 'p-liv-vase', kind: 'vase', material: 'ceramic', x: 10.6, y: 0.48, z: 4.4, labelAr: 'فازة الصالة' },
     { id: 'p-stu-lamp', kind: 'lamp', material: 'glass', x: 11.6, y: 0.8, z: 11.4, labelAr: 'أباجورة المكتب' },
+    ...UPPER_PROPS,
   ],
   notes: [
     {

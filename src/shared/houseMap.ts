@@ -20,6 +20,7 @@ export interface AABB {
 
 export interface WallSegment {
   id: string;
+  floor?: number;
   x1: number;
   z1: number;
   x2: number;
@@ -29,6 +30,7 @@ export interface WallSegment {
 }
 
 export interface DoorHeader {
+  floor?: number;
   x1: number;
   z1: number;
   x2: number;
@@ -40,6 +42,7 @@ export interface DoorHeader {
 
 export interface DoorDef {
   id: string;
+  floor?: number;
   label: string;
   x: number;
   z: number;
@@ -51,6 +54,7 @@ export interface DoorDef {
 
 export interface WardrobeDef {
   id: string;
+  floor?: number;
   roomId: string;
   x: number;
   z: number;
@@ -61,6 +65,7 @@ export interface WardrobeDef {
 
 export interface RoomDef {
   id: string;
+  floor?: number;
   nameAr: string;
   minX: number;
   maxX: number;
@@ -71,6 +76,7 @@ export interface RoomDef {
 
 export interface FurnitureDef {
   id: string;
+  floor?: number;
   kind:
     | 'bed'
     | 'nightstand'
@@ -98,6 +104,7 @@ export interface FurnitureDef {
 }
 
 export interface SconceDef {
+  floor?: number;
   x: number;
   y: number;
   z: number;
