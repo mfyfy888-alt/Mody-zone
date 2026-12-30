@@ -86,6 +86,8 @@ function buildThemedMap(
     return m;
   };
 
+  const ownTextures: THREE.Texture[] = [];
+
   const wallMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: map.atmosphere.wallColor,
@@ -94,19 +96,48 @@ function buildThemedMap(
       metalness: 0.04,
     }),
   );
-  const floorMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: map.atmosphere.floorColor,
-      map:
-        map.id === 'hospital'
-          ? textures.tileFloor
-          : map.id === 'forest'
-            ? textures.stoneFloor
-            : textures.woodFloor,
-      roughness: map.id === 'hospital' ? 0.55 : 0.88,
-      metalness: 0.06,
-    }),
-  );
+
+  let floorMat: THREE.MeshStandardMaterial;
+  if (map.id === 'forest') {
+    const texLoader = new THREE.TextureLoader();
+    const repeatX = Math.max(1, Math.round((map.halfW * 2) / 3));
+    const repeatY = Math.max(1, Math.round((map.halfD * 2) / 3));
+
+    const groundColor = texLoader.load('/textures/ground_color.jpg');
+    groundColor.colorSpace = THREE.SRGBColorSpace;
+    groundColor.wrapS = THREE.RepeatWrapping;
+    groundColor.wrapT = THREE.RepeatWrapping;
+    groundColor.repeat.set(repeatX, repeatY);
+
+    const groundNormal = texLoader.load('/textures/ground_normal.jpg');
+    groundNormal.colorSpace = THREE.NoColorSpace;
+    groundNormal.wrapS = THREE.RepeatWrapping;
+    groundNormal.wrapT = THREE.RepeatWrapping;
+    groundNormal.repeat.set(repeatX, repeatY);
+
+    ownTextures.push(groundColor, groundNormal);
+
+    floorMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: groundColor,
+        normalMap: groundNormal,
+        normalScale: new THREE.Vector2(1.15, 1.15),
+        roughness: 0.92,
+        metalness: 0.04,
+      }),
+    );
+  } else {
+    floorMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: map.atmosphere.floorColor,
+        map: map.id === 'hospital' ? textures.tileFloor : textures.woodFloor,
+        roughness: map.id === 'hospital' ? 0.55 : 0.88,
+        metalness: 0.06,
+      }),
+    );
+  }
+
   const ceilMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: map.atmosphere.ceilingColor,
@@ -262,8 +293,13 @@ function buildThemedMap(
     group.add(mesh);
   }
 
-  // Extra decorative trees around forest perimeter for atmosphere
+  // Extra decorative trees around forest perimeter + clear moonlight for normal map relief
   if (map.id === 'forest') {
+    const moonLight = new THREE.DirectionalLight(0xedf2fa, 1.35);
+    moonLight.position.set(14, 24, 16);
+    moonLight.castShadow = false;
+    group.add(moonLight);
+
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.26, 0.38, 5.5, 7));
     const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2b1e16, roughness: 0.98 }));
     const crownGeo = trackGeo(new THREE.ConeGeometry(1.9, 4.2, 7));
@@ -340,6 +376,7 @@ function buildThemedMap(
     dispose: () => {
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
+      ownTextures.forEach((t) => t.dispose());
     },
   };
 }
