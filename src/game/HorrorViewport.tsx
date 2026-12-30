@@ -1281,7 +1281,6 @@ export function HorrorViewport({
       for (const [tid, pm] of house.extras.pickupMeshes.entries()) {
         const tp = state.toolPickups.find((it) => it.id === tid);
         pm.visible = Boolean(state.toolsEnabled && tp && tp.available);
-        if (pm.visible) pm.rotation.y = elapsed * 2.0;
       }
       // Sync banana peels
       const bananaIds = new Set(state.bananas.map((b) => b.id));

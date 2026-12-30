@@ -527,22 +527,83 @@ function buildWorldExtras(
     genMeshes.set(g.id, { group: gg, beacon, mat });
   }
 
-  // 7. Defense tool recharge pickups
+  // 7. Defense tool recharge pickups (grounded metal supply boxes instead of glowing crystals)
   const pickupMeshes = new Map<string, THREE.Object3D>();
-  const pickGeo = trackGeo(new THREE.OctahedronGeometry(0.22));
-  const pickMat = trackMat(
+  const crateBodyGeo = trackGeo(new THREE.BoxGeometry(0.46, 0.24, 0.3));
+  const crateLidGeo = trackGeo(new THREE.BoxGeometry(0.49, 0.05, 0.33));
+  const crateStrapGeo = trackGeo(new THREE.BoxGeometry(0.06, 0.25, 0.315));
+  const crateLatchGeo = trackGeo(new THREE.BoxGeometry(0.045, 0.07, 0.025));
+  const crateHandleGeo = trackGeo(new THREE.BoxGeometry(0.18, 0.035, 0.04));
+  const crateBatteryGeo = trackGeo(new THREE.CylinderGeometry(0.042, 0.042, 0.13, 8));
+
+  const crateBodyMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0284c7,
-      emissiveIntensity: 0.85,
-      roughness: 0.3,
+      color: 0x3b4238, // matte olive-steel
+      roughness: 0.78,
+      metalness: 0.38,
     }),
   );
+  const crateLidMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x2f342d,
+      roughness: 0.72,
+      metalness: 0.48,
+    }),
+  );
+  const crateStripeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x9a7b3f, // subtle muted ochre tape band for flashlight readability
+      roughness: 0.88,
+      metalness: 0.05,
+    }),
+  );
+  const crateBrassMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x8f7440,
+      roughness: 0.48,
+      metalness: 0.72,
+    }),
+  );
+  const crateBatteryMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x2b2d30,
+      roughness: 0.52,
+      metalness: 0.58,
+    }),
+  );
+
   for (const tp of map.toolPickups) {
-    const pm = new THREE.Mesh(pickGeo, pickMat);
-    pm.position.set(tp.x, 0.6, tp.z);
-    group.add(pm);
-    pickupMeshes.set(tp.id, pm);
+    const crate = new THREE.Group();
+    crate.position.set(tp.x, 0, tp.z);
+    // Natural hand-placed floor angle per spawn coordinate
+    crate.rotation.y = ((tp.x * 1.7 + tp.z * 0.9) % 1) * Math.PI * 0.5;
+
+    const body = new THREE.Mesh(crateBodyGeo, crateBodyMat);
+    body.position.y = 0.12;
+    const lid = new THREE.Mesh(crateLidGeo, crateLidMat);
+    lid.position.y = 0.255;
+
+    const strapL = new THREE.Mesh(crateStrapGeo, crateStripeMat);
+    strapL.position.set(-0.14, 0.13, 0);
+    const strapR = new THREE.Mesh(crateStrapGeo, crateStripeMat);
+    strapR.position.set(0.14, 0.13, 0);
+
+    const latchL = new THREE.Mesh(crateLatchGeo, crateBrassMat);
+    latchL.position.set(-0.12, 0.21, 0.162);
+    const latchR = new THREE.Mesh(crateLatchGeo, crateBrassMat);
+    latchR.position.set(0.12, 0.21, 0.162);
+
+    const handle = new THREE.Mesh(crateHandleGeo, crateLidMat);
+    handle.position.set(0, 0.295, 0);
+
+    const bat = new THREE.Mesh(crateBatteryGeo, crateBatteryMat);
+    bat.position.set(0.28, 0.065, 0.06);
+    const batCap = new THREE.Mesh(crateLatchGeo, crateBrassMat);
+    batCap.position.set(0.28, 0.14, 0.06);
+
+    crate.add(body, lid, strapL, strapR, latchL, latchR, handle, bat, batCap);
+    group.add(crate);
+    pickupMeshes.set(tp.id, crate);
   }
 
   // 8. Puzzle stations & secondary parts (populated dynamically from snapshot)
